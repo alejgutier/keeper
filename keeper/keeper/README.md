@@ -1,0 +1,105 @@
+# Keeper — codigo fuente limpio
+
+Keeper es una aplicacion de escritorio para consultar y mantener tablas Apache Impala. Esta
+carpeta contiene solamente el codigo Python, el recurso visual y la lista de dependencias de
+ejecucion. No incluye instaladores, recuperadores, archivos cifrados ni mecanismos de extraccion.
+
+## Archivos que deben reconstruirse
+
+Para ejecutar Keeper en el equipo corporativo deben conservarse exactamente:
+
+1. `run_keeper.py`
+2. `requirements-windows.txt`
+3. `src/keeper_app/` completo
+4. `src/keeper_engine/` completo
+
+`README.md` es documentacion; no es necesario para iniciar la aplicacion mediante
+`run_keeper.py`.
+
+Para compilar un ejecutable también deben copiarse:
+
+5. `compilar_keeper.py`
+6. `requirements-compilacion.txt`
+
+## Requisitos
+
+- Windows de 64 bits.
+- Python 3.9.12 de 64 bits.
+- PySide6 Essentials 6.8.3.
+- pyodbc y el controlador ODBC de Impala aprobado por la empresa.
+
+Las dependencias deben ser instaladas por TI o desde el repositorio corporativo autorizado.
+Keeper no descarga ni instala componentes por cuenta propia.
+
+## Inicio controlado
+
+Desde una consola normal ubicada en la carpeta del proyecto:
+
+```text
+python run_keeper.py
+```
+
+Keeper inicia buscando los DSN ODBC de Impala instalados en Windows. Excluye perfiles cuyo nombre
+o controlador contenga `sample`, prioriza `impala-virtual-prd` y, si no existe, selecciona otro DSN
+de Impala disponible. La primera sincronizacion se ejecuta en segundo plano para el usuario de la
+sesion del PC. Si Impala no responde, Keeper conserva el ultimo snapshot local valido, pero no
+ejecuta mantenimiento hasta recuperar la conexion.
+
+## Compilación asistida con Nuitka
+
+El asistente es un archivo Python transparente. No ejecuta BAT ni PowerShell, no descarga
+componentes y no solicita permisos administrativos. Requiere que TI haya provisionado las
+dependencias y Microsoft Visual C++ Build Tools en el equipo de compilación.
+
+Primero, TI puede instalar las dependencias desde su repositorio corporativo autorizado:
+
+```text
+python -m pip install -r requirements-compilacion.txt
+```
+
+Luego ejecute desde una consola normal abierta en la carpeta de Keeper:
+
+```text
+python compilar_keeper.py
+```
+
+El asistente solicitará versión, fecha de producción, empresa y tipo de salida. La opción
+predeterminada genera una carpeta portable porque facilita diagnosticar dependencias; después de
+validarla puede elegir la opción de un solo `Keeper.exe`. Cada compilación se guarda en una carpeta
+nueva dentro de `dist`, junto con un reporte de Nuitka y `compilacion.log.txt`.
+
+El comando opcional `python compilar_keeper.py --check` comprueba el equipo sin compilar. Keeper
+exige CPython 3.9.12 de 64 bits y usa MSVC instalado por la empresa para evitar descargas de
+compiladores durante el proceso.
+
+## Funciones conservadas
+
+- usuario inicial tomado de la sesion del PC y opcion para consultar otro usuario;
+- autodescubrimiento del DSN ODBC y snapshots separados por usuario;
+- snapshot local SQLite y conciliacion con las dos cargas diarias de la tabla central;
+- continuidad local cuando Impala o la carga central no estan disponibles;
+- compute stats completo e incremental para particiones pendientes;
+- cambio de propietario;
+- depuracion mediante `DROP TABLE ... PURGE` con confirmacion reforzada;
+- recreacion de tablas particionadas y no particionadas;
+- controles de calidad antes y despues del intercambio de nombres;
+- backup, rollback y recuperacion de recreaciones interrumpidas;
+- cola de trabajos con concurrencia configurable, pausa y cancelacion de pendientes y
+  reintento exclusivo de fallidos, sin bloquear la navegacion;
+- recreacion guiada con ocho etapas visibles, progreso por tabla y progreso general;
+- terminal alineada y filtrable por nivel, busqueda, SQL/detalles opcionales, copia y descarga;
+- historial filtrable por usuario, equipo, operacion, resultado, tabla y fechas, con exportacion
+  de auditoria en CSV o JSON;
+- multiples recordatorios configurables con acciones para abrir riesgos, posponer una hora o
+  silenciar el resto del dia;
+- splash y bandeja del sistema con accesos a los recordatorios activos.
+
+## Validacion minima
+
+Despues de escribir cada archivo, guarde y verifique que el editor no reporte errores de sintaxis.
+Antes de usar tablas productivas deben validarse permisos, DSN, esquema de la tabla central,
+tablas externas/administradas, particionadas/no particionadas, recuperacion ante caidas y controles
+de calidad con datos desechables.
+
+Nunca introduzca credenciales directamente en el codigo. Keeper utiliza la identidad configurada
+en el DSN corporativo y almacena sus datos locales en `%LOCALAPPDATA%\Keeper`.

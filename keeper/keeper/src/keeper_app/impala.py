@@ -1,0 +1,222 @@
+from __future__ import annotations
+
+import re
+import random
+from typing import List
+
+from keeper_engine import CatalogEntry, DbApiExecutor, LocalCatalogStore, QualifiedTable
+
+from .config import ImpalaSettings
+
+
+_SAFE_DSN = re.compile(r"^[A-Za-z0-9_. ()-]+$")
+PREFERRED_DSN = "impala-virtual-prd"
+
+
+def discover_impala_dsns() -> tuple[str, ...]:
+    """Return configured Impala DSNs, excluding vendor sample profiles."""
+    try:
+        import pyodbc
+    except ImportError:
+        return ()
+    try:
+        sources = pyodbc.dataSources()
+    except Exception:
+        return ()
+    candidates = []
+    for name, driver in sources.items():
+        searchable = "{} {}".format(name, driver).casefold()
+        if "impala" not in searchable or "sample" in searchable:
+            continue
+        if _SAFE_DSN.fullmatch(str(name)):
+            candidates.append(str(name))
+    return tuple(sorted(set(candidates), key=str.casefold))
+
+
+def choose_impala_dsn(candidates: tuple[str, ...]) -> str:
+    """Prefer production; otherwise choose one available Impala profile."""
+    for candidate in candidates:
+        if candidate.casefold() == PREFERRED_DSN.casefold():
+            return candidate
+    return random.SystemRandom().choice(candidates) if candidates else ""
+
+
+class OdbcConnectionFactory:
+    def __init__(self, settings: ImpalaSettings) -> None:
+        self.settings = settings
+
+    def __call__(self):
+        if not self.settings.dsn or not _SAFE_DSN.fullmatch(self.settings.dsn):
+            raise ValueError("El nombre del DSN está vacío o contiene caracteres no permitidos")
+        try:
+            import pyodbc
+        except ImportError as error:
+            raise RuntimeError(
+                "Falta pyodbc. Instale Keeper con el extra [impala]."
+            ) from error
+        return pyodbc.connect(
+            "DSN={}".format(self.settings.dsn),
+            autocommit=True,
+            timeout=self.settings.connection_timeout_seconds,
+        )
+
+
+class ImpalaCatalogSynchronizer:
+    """Loads the latest central snapshot and atomically replaces the local copy."""
+
+    def __init__(
+        self,
+        executor: DbApiExecutor,
+        store: LocalCatalogStore,
+        source_table: str,
+    ) -> None:
+        self.executor = executor
+        self.store = store
+        self.source_table = QualifiedTable.parse(source_table)
+
+    def refresh(self, owner: str) -> int:
+        requested_owner = owner.strip()
+        try:
+            result = self.executor.query(
+                self.snapshot_sql(),
+                (requested_owner,),
+            )
+        except Exception as error:
+            self.store.record_refresh_failure(str(error), owner=requested_owner)
+            raise
+        columns = {name.casefold(): index for index, name in enumerate(result.columns)}
+        required = {
+            "table_name",
+            "owner",
+            "age_days",
+            "size_gb",
+            "file_format",
+            "is_partitioned",
+            "stats_state",
+            "measured_at",
+        }
+        missing = required.difference(columns)
+        if missing:
+            raise RuntimeError(
+                "La consulta de catálogo no devolvió estas columnas: {}".format(
+                    ", ".join(sorted(missing))
+                )
+            )
+        measurement_values = [
+            str(row[columns["measured_at"]]).strip()
+            for row in result.rows
+            if row[columns["measured_at"]] is not None
+        ]
+        measured_at = (
+            max(measurement_values)
+            if measurement_values
+            else ""
+        )
+        if not measured_at:
+            raise RuntimeError(
+                "La carga central no devolvió una fecha de medición; "
+                "se conservó el snapshot local"
+            )
+        entries: List[CatalogEntry] = []
+        for row in result.rows:
+            raw_table_name = row[columns["table_name"]]
+            raw_owner = row[columns["owner"]]
+            if raw_table_name is None or raw_owner is None:
+                continue
+            table_name = str(raw_table_name).strip()
+            row_owner = str(raw_owner).strip()
+            if not table_name or not row_owner:
+                continue
+            entries.append(
+                CatalogEntry(
+                    table_name=table_name,
+                    owner=row_owner,
+                    age_days=int(row[columns["age_days"]] or 0),
+                    size_gb=float(row[columns["size_gb"]] or 0),
+                    file_format=str(row[columns["file_format"]] or "").upper(),
+                    is_partitioned=self._as_bool(row[columns["is_partitioned"]]),
+                    stats_state=self._stats_state(row[columns["stats_state"]]),
+                    measured_at=(
+                        str(row[columns["measured_at"]]).strip() or measured_at
+                    ),
+                )
+            )
+        self.store.replace_snapshot(
+            entries,
+            measured_at,
+            owner=requested_owner,
+            allow_empty=True,
+        )
+        return len(entries)
+
+    def snapshot_sql(self) -> str:
+        table = self.source_table.sql
+        return f"""
+WITH latest_ingestion AS (
+    SELECT ingestion_year, ingestion_month, ingestion_day
+    FROM {table}
+    GROUP BY ingestion_year, ingestion_month, ingestion_day
+    ORDER BY ingestion_year DESC, ingestion_month DESC, ingestion_day DESC
+    LIMIT 1
+),
+latest_measurement AS (
+    SELECT MAX(t.fecha_medicion) AS measured_at
+    FROM {table} t
+    INNER JOIN latest_ingestion i
+        ON t.ingestion_year = i.ingestion_year
+       AND t.ingestion_month = i.ingestion_month
+       AND t.ingestion_day = i.ingestion_day
+),
+catalog_rows AS (
+    SELECT
+        concat_ws('.', t.zona, t.tabla) AS table_name,
+        t.autor AS owner,
+        datediff(t.fecha_medicion, t.fecha_creacion) AS age_days,
+        round(t.tamano, 2) AS size_gb,
+        CASE WHEN CAST(t.formato_parquet AS STRING) = '1'
+             THEN 'PARQUET' ELSE 'TEXT' END AS file_format,
+        t.particiones AS is_partitioned,
+        t.estadisticas_actualizadas AS stats_state,
+        CAST(m.measured_at AS STRING) AS measured_at
+    FROM {table} t
+    INNER JOIN latest_ingestion i
+        ON t.ingestion_year = i.ingestion_year
+       AND t.ingestion_month = i.ingestion_month
+       AND t.ingestion_day = i.ingestion_day
+    CROSS JOIN latest_measurement m
+    WHERE t.autor = ?
+)
+SELECT
+    table_name, owner, age_days, size_gb, file_format,
+    is_partitioned, stats_state, measured_at
+FROM catalog_rows
+UNION ALL
+SELECT
+    CAST(NULL AS STRING) AS table_name,
+    CAST(NULL AS STRING) AS owner,
+    CAST(0 AS INT) AS age_days,
+    CAST(0 AS DOUBLE) AS size_gb,
+    CAST('' AS STRING) AS file_format,
+    CAST(0 AS TINYINT) AS is_partitioned,
+    CAST(0 AS TINYINT) AS stats_state,
+    CAST(m.measured_at AS STRING) AS measured_at
+FROM latest_measurement m
+WHERE NOT EXISTS (SELECT 1 FROM catalog_rows)
+ORDER BY age_days DESC, size_gb DESC
+""".strip()
+
+    @staticmethod
+    def _as_bool(value) -> bool:
+        return str(value).strip().casefold() in {"1", "true", "yes", "si", "sí"}
+
+    @staticmethod
+    def _stats_state(value) -> str:
+        return "current" if ImpalaCatalogSynchronizer._as_bool(value) else "missing"
+
+
+def build_impala_services(
+    settings: ImpalaSettings,
+    store: LocalCatalogStore,
+) -> tuple[DbApiExecutor, ImpalaCatalogSynchronizer]:
+    executor = DbApiExecutor(OdbcConnectionFactory(settings))
+    return executor, ImpalaCatalogSynchronizer(executor, store, settings.source_table)
