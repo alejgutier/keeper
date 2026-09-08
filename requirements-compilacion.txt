@@ -1,0 +1,4 @@
+# Dependencias que TI debe provisionar para compilar Keeper.
+-r requirements-windows.txt
+Nuitka>=2.5,<5
+zstandard>=0.23,<1

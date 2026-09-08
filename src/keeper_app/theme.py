@@ -1,0 +1,362 @@
+APP_STYLE = """
+QWidget {
+    color: #13202D;
+    font-family: "Aptos", "Segoe UI";
+    font-size: 13px;
+}
+QMainWindow, #AppRoot, #Page { background: #E9EFF1; }
+QStatusBar {
+    background: #E9EFF1;
+    color: #657381;
+    border-top: 1px solid #D5DEE2;
+}
+
+/* Navigation rail */
+#Sidebar {
+    background: #07131F;
+    border: none;
+}
+#SideEyebrow, #SideSection {
+    color: #607286;
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 2px;
+}
+#BrandMark {
+    background: #31D7F4;
+    color: #07131F;
+    border-radius: 11px;
+    font-size: 18px;
+    font-weight: 900;
+}
+#Brand { color: #F5FAFC; font-size: 20px; font-weight: 800; }
+#BrandSub { color: #77899D; font-size: 9px; font-weight: 700; }
+#SideVersion { color: #42566B; font-size: 9px; font-weight: 700; }
+QPushButton[nav="true"] {
+    color: #91A2B4;
+    background: transparent;
+    border: none;
+    border-radius: 8px;
+    min-height: 34px;
+    padding: 0 10px;
+    text-align: left;
+    font-weight: 650;
+}
+QPushButton[nav="true"]:hover { background: #0E2031; color: #F4FBFD; }
+QPushButton[nav="true"][active="true"] {
+    background: #102B3D;
+    color: #7BEAFF;
+    border-left: 3px solid #31D7F4;
+}
+#SideStatus {
+    background: #0B1D2C;
+    border: 1px solid #183349;
+    border-radius: 10px;
+}
+#ModeLabel { color: #49D9A8; font-weight: 800; }
+
+/* Page framing */
+#TopEyebrow, #ControlLabel {
+    color: #617280;
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 1px;
+}
+#PageTitle { font-size: 27px; font-weight: 800; color: #0B1824; }
+#PageSubtitle { color: #637381; }
+
+/* The operational radar is Keeper's visual signature */
+#CommandDeck {
+    background: #0B1927;
+    border: 1px solid #173044;
+    border-radius: 14px;
+}
+#DeckEyebrow {
+    color: #71859A;
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 2px;
+}
+#RadarValue {
+    color: #FF796F;
+    font-size: 40px;
+    font-weight: 900;
+}
+#RadarCopy {
+    color: #DDE7EC;
+    font-size: 13px;
+    font-weight: 650;
+}
+#SignalCell {
+    background: #102333;
+    border: 1px solid #1D384C;
+    border-radius: 9px;
+}
+#SignalValue { color: #F6FBFD; font-size: 25px; font-weight: 850; }
+#SignalLabel { color: #768A9D; font-size: 9px; font-weight: 800; }
+#PolicyCell {
+    background: #101F30;
+    border: 1px dashed #355064;
+    border-radius: 9px;
+}
+#PolicyValue { color: #FFCC6E; font-size: 18px; font-weight: 850; }
+#PolicyCopy { color: #8193A5; font-size: 10px; }
+
+QLineEdit, QComboBox, QSpinBox, QTimeEdit {
+    background: #F9FBFB;
+    color: #142330;
+    border: 1px solid #C9D5DA;
+    border-radius: 8px;
+    min-height: 35px;
+    padding: 0 10px;
+    selection-background-color: #9DEBFA;
+}
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QTimeEdit:focus {
+    border: 1px solid #19AEC9;
+    background: #FFFFFF;
+}
+QPushButton {
+    background: #F9FBFB;
+    color: #20313E;
+    border: 1px solid #C9D5DA;
+    border-radius: 8px;
+    min-height: 35px;
+    padding: 0 13px;
+    font-weight: 700;
+}
+QPushButton:hover { background: #FFFFFF; border-color: #8EA4AE; }
+QPushButton:disabled {
+    color: #9AA7AE;
+    background: #E4E9EB;
+    border-color: #D7DEE1;
+}
+QPushButton[primary="true"] {
+    background: #0D8FA8;
+    border-color: #0D8FA8;
+    color: #FFFFFF;
+}
+QPushButton[primary="true"]:hover { background: #087B91; }
+QPushButton[primary="true"]:disabled {
+    color: #91A2A9;
+    background: #D4DCDF;
+    border-color: #D4DCDF;
+}
+QPushButton[danger="true"] {
+    color: #C23E38;
+    border-color: #ECB4AF;
+    background: #FFF9F7;
+}
+QPushButton[danger="true"]:hover { background: #FFEDEA; }
+QPushButton[conflict="true"] {
+    color: #E5D5FF;
+    background: #38245D;
+    border-color: #6844A8;
+}
+QPushButton[conflict="true"]:hover { background: #4A3078; }
+#PendingPill {
+    background: #FFF0C9;
+    color: #785300;
+    border: 1px solid #E9D08A;
+    border-radius: 8px;
+    padding: 7px 10px;
+    font-weight: 700;
+}
+
+/* Work surface */
+#TableShell {
+    background: #FFFFFF;
+    border: 1px solid #CAD6DB;
+    border-radius: 12px;
+}
+QTableWidget {
+    background: #FFFFFF;
+    alternate-background-color: #F8FAFA;
+    border: none;
+    border-radius: 12px;
+    gridline-color: transparent;
+    selection-background-color: #D9F4F7;
+    selection-color: #0C2630;
+    outline: none;
+}
+QTableWidget::item { padding: 5px 7px; border-bottom: 1px solid #E8EDEF; }
+QHeaderView::section {
+    background: #F0F4F5;
+    color: #536570;
+    border: none;
+    border-bottom: 1px solid #D4DEE2;
+    padding: 10px 8px;
+    font-size: 10px;
+    font-weight: 800;
+}
+#CommandBar {
+    background: #F4F7F7;
+    border-top: 1px solid #D7E0E3;
+    border-bottom-left-radius: 12px;
+    border-bottom-right-radius: 12px;
+}
+#SelectionCount {
+    color: #536873;
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 1px;
+}
+#WorkspaceSplitter::handle {
+    background: transparent;
+    width: 10px;
+}
+
+/* Live table inspector */
+#Inspector {
+    background: #101C2C;
+    border: 1px solid #20364A;
+    border-radius: 12px;
+}
+#InspectorEyebrow {
+    color: #647C91;
+    font-size: 9px;
+    font-weight: 850;
+    letter-spacing: 2px;
+}
+#InspectorDatabase { color: #31D7F4; font-size: 10px; font-weight: 850; }
+#InspectorName { color: #F3F8FA; font-size: 18px; font-weight: 800; }
+#InspectorRisk { color: #8293A3; font-size: 10px; font-weight: 800; }
+#InspectorFact {
+    background: #162538;
+    border: 1px solid #243A50;
+    border-radius: 8px;
+}
+#InspectorFactValue { color: #F2F8FA; font-size: 15px; font-weight: 800; }
+#InspectorFactLabel { color: #6F8295; font-size: 9px; font-weight: 800; }
+#InspectorDivider { background: #26394A; border: none; }
+#InspectorMeta { color: #A9B6C2; padding: 3px 0; }
+#InspectorAction {
+    color: #E1E9ED;
+    background: #17283A;
+    border-left: 3px solid #31D7F4;
+    padding: 11px;
+    line-height: 1.35;
+}
+
+#ActivityDeck, #ReminderDeck {
+    background: #0E2130;
+    border: 1px solid #1D3B4F;
+    border-radius: 10px;
+}
+#HistoryFilters {
+    background: #F4F7F8;
+    border: 1px solid #CAD7DC;
+    border-radius: 11px;
+}
+#ActionableReminder {
+    background: #102536;
+    border: 1px solid #2B5368;
+    border-left: 4px solid #FFBE55;
+    border-radius: 11px;
+}
+#ActivityMark {
+    color: #53DDF5;
+    font-size: 10px;
+    font-weight: 850;
+    letter-spacing: 1px;
+}
+#ActivityCopy { color: #B5C3CD; }
+#ActivityHint {
+    color: #FFCA67;
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 1px;
+}
+#RecoveryCount {
+    color: #FFCA67;
+    background: #342A17;
+    border: 1px solid #5B4722;
+    border-radius: 7px;
+    padding: 5px 8px;
+    font-size: 9px;
+    font-weight: 850;
+}
+QPushButton[recovery="true"] {
+    color: #07131F;
+    background: #FFCA67;
+    border: 1px solid #FFCA67;
+}
+QPushButton[recovery="true"]:hover { background: #FFD98A; }
+QPushButton[recovery="true"]:disabled {
+    color: #607386;
+    background: #17283A;
+    border-color: #294056;
+}
+
+QTabWidget::pane { border: 1px solid #CED9DD; background: white; }
+QTabBar::tab { padding: 9px 18px; color: #64748B; }
+QTabBar::tab:selected { color: #0D8FA8; border-bottom: 2px solid #0D8FA8; }
+
+/* Permanent execution console */
+#Terminal {
+    background: #07111C;
+    color: #D9E5EB;
+    border: none;
+    font-family: "Cascadia Mono", "Consolas";
+    font-size: 12px;
+    padding: 7px;
+}
+#TerminalHeader { background: #0B1927; }
+#TerminalHeader QLineEdit, #TerminalHeader QComboBox {
+    color: #DCE8ED;
+    background: #102536;
+    border-color: #284459;
+    min-height: 27px;
+}
+#TerminalHeader QCheckBox { color: #91A4B6; spacing: 5px; }
+#TerminalHeader QPushButton {
+    color: #B9C8D2;
+    background: #102536;
+    border-color: #284459;
+    min-height: 25px;
+    padding: 0 9px;
+}
+#TerminalProgress {
+    background: #0B1927;
+    border-top: 1px solid #173044;
+}
+#ProgressLabel {
+    color: #94A3B8;
+    font-family: "Cascadia Mono", "Consolas";
+    font-size: 10px;
+}
+QProgressBar {
+    color: #D9E5EB;
+    background: #132638;
+    border: 1px solid #284158;
+    border-radius: 6px;
+    height: 13px;
+    text-align: center;
+    font-size: 8px;
+    font-weight: 800;
+}
+QProgressBar::chunk {
+    background: #22B8CF;
+    border-radius: 5px;
+}
+#TerminalTitle { color: #DBE7EC; font-size: 10px; font-weight: 800; letter-spacing: 1px; }
+#TerminalLive {
+    color: #50DBAA;
+    background: #12352E;
+    border-radius: 7px;
+    padding: 3px 8px;
+    font-size: 9px;
+    font-weight: 800;
+}
+QScrollBar:vertical {
+    background: transparent;
+    width: 10px;
+    margin: 2px;
+}
+QScrollBar::handle:vertical {
+    background: #A9B7BD;
+    min-height: 28px;
+    border-radius: 4px;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QToolTip { background: #07131F; color: white; border: none; padding: 6px; }
+"""
