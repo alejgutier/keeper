@@ -4,9 +4,10 @@ Keeper es una aplicacion de escritorio para consultar y mantener tablas Apache I
 carpeta contiene solamente el codigo Python, el recurso visual y la lista de dependencias de
 ejecucion. No incluye instaladores, recuperadores, archivos cifrados ni mecanismos de extraccion.
 
-## Archivos que deben reconstruirse
+## Estructura unica de produccion
 
-Para ejecutar Keeper en el equipo corporativo deben conservarse exactamente:
+Esta es la unica copia vigente de Keeper. Para ejecutarla en el equipo corporativo deben
+conservarse exactamente:
 
 1. `run_keeper.py`
 2. `requirements-windows.txt`
@@ -16,10 +17,14 @@ Para ejecutar Keeper en el equipo corporativo deben conservarse exactamente:
 `README.md` es documentacion; no es necesario para iniciar la aplicacion mediante
 `run_keeper.py`.
 
-Para compilar un ejecutable también deben copiarse:
+Para compilar un ejecutable tambien deben conservarse:
 
 5. `compilar_keeper.py`
 6. `requirements-compilacion.txt`
+
+La carpeta no incluye otra copia anidada de Keeper, pruebas, instaladores, archivos BAT,
+PowerShell, paquetes codificados ni herramientas de recuperacion. Esos elementos no participan
+en la ejecucion ni en la compilacion asistida de esta version.
 
 ## Requisitos
 
@@ -82,18 +87,40 @@ compiladores durante el proceso.
 - compute stats completo e incremental para particiones pendientes;
 - cambio de propietario;
 - depuracion mediante `DROP TABLE ... PURGE` con confirmacion reforzada;
-- recreacion de tablas particionadas y no particionadas, con `PARTITION (...)` dinamico y
-  las claves de particion al final del `SELECT` en el orden declarado por Impala;
-- controles de calidad antes y despues del intercambio de nombres;
-- backup, rollback y recuperacion de recreaciones interrumpidas;
-- cola de trabajos con concurrencia configurable, pausa y cancelacion de pendientes y
-  reintento exclusivo de fallidos, sin bloquear la navegacion;
-- recreacion guiada con ocho etapas visibles, progreso por tabla y progreso general;
+- recreacion seleccionable **Automática**, **Completa** o **Por particiones** desde el mismo
+  diálogo; la estrategia automática usa checkpoints desde 20 GB o 64 particiones, mientras
+  que las tablas sin particiones siempre usan la ruta completa compatible;
+- en la ruta completa de tablas particionadas se usa `PARTITION (...)` dinámico y las claves
+  de partición quedan al final del `SELECT` en el orden declarado por Impala;
+- en la ruta por particiones cada `INSERT OVERWRITE ... PARTITION (...)` es idempotente y las
+  validaciones rápidas se agrupan en lotes adaptativos de hasta 2 GB/32 particiones; esto reduce
+  viajes ODBC conservando checkpoints SQLite y reintentos sin filas duplicadas;
+- una validacion estricta de la candidata antes del intercambio y una verificacion rapida
+  de la productiva despues del renombre, evitando recorridos completos duplicados;
+- cambio de propietario condicional: Keeper omite `ALTER OWNER` cuando la tabla final ya conserva
+  el propietario y tipo correctos;
+- backup transitorio solo durante el corte, rollback y recuperacion de recreaciones
+  interrumpidas; por defecto la copia anterior se elimina apenas la productiva queda validada;
+- una única sesión ODBC reutilizable por trabajo evita reconectar para cada `SHOW`, validación o
+  sentencia; las verificaciones de candados usan una conexión independiente por seguridad;
+- bloqueo distribuido por tabla mediante un artefacto mínimo en Impala: dos equipos no pueden
+  recrear simultáneamente la misma tabla y compute/owner/depuración rechazan una tabla bloqueada;
+  el candado renueva un lease cada 10 minutos y se considera vencido después de 30 minutos sin
+  señal. Keeper solo retira automáticamente un candado huérfano cuando dos lecturas confirman al
+  mismo propietario y no existen temporales, backups ni cuarentenas de aquella recreación;
+- cola de trabajos con máximo global y límites separados para recreaciones, estadísticas y
+  operaciones livianas; pausa, cancelación real de pendientes o activos y reintento exclusivo de
+  fallidos sin bloquear la navegación;
+- una cancelación activa solicita `cursor.cancel()` al ODBC y detiene nuevas etapas; si era una
+  recreación, conserva la original y deja la copia parcial disponible solo para recuperación manual;
+- vista previa de recreación con estrategia prevista por tabla, volumen de origen, pico de espacio
+  temporal, calidad elegida y concurrencia efectiva antes de confirmar;
+- timeline adaptativo con las etapas reales de recreación, estadísticas, depuración, cambio de dueño, sincronización y recuperación; progreso por tabla y progreso general;
 - terminal alineada y filtrable por nivel, busqueda, SQL/detalles opcionales, copia y descarga;
 - modo de terminal a pantalla completa mediante el boton **Expandir** o `F11`, restaurable con
   el mismo boton, `F11` o `Esc`;
-- historial filtrable por usuario, equipo, operacion, resultado, tabla y fechas, con exportacion
-  de auditoria en CSV o JSON;
+- historial filtrable por usuario, equipo, operacion, resultado, tabla y fechas, detalle de log
+  expandible y exportacion de auditoria en CSV o JSON;
 - recordatorios por umbral automático, día semanal, fecha específica o semana del mes, con
   acciones para abrir riesgos, posponer una hora o silenciar el resto del día;
 - actualizaciones automáticas del catálogo a las 10:00 y 15:00 de forma predeterminada, con

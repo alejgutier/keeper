@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Optional
 
 from .errors import MetadataError
 from .executor import QueryExecutor, QueryResult
-from .models import Column, OwnerKind, QualifiedTable, TableMetadata
+from .models import Column, OwnerKind, PartitionSpec, QualifiedTable, TableMetadata
 
 
 class ImpalaMetadataReader:
@@ -34,6 +34,60 @@ class ImpalaMetadataReader:
             owner=formatted.get("owner") or None,
             owner_kind=owner_kind,
         )
+
+    def owner(self, table: QualifiedTable) -> tuple[Optional[str], OwnerKind]:
+        """Read only the ownership fields needed during recreation closure."""
+
+        formatted = self._parse_formatted(
+            self.executor.query(f"DESCRIBE FORMATTED {table.sql}")
+        )
+        owner_kind = (
+            OwnerKind.ROLE
+            if formatted.get("owner type", "USER").upper() == "ROLE"
+            else OwnerKind.USER
+        )
+        return formatted.get("owner") or None, owner_kind
+
+    def partitions(self, metadata: TableMetadata) -> tuple[PartitionSpec, ...]:
+        """Return every concrete partition using Impala's metadata result."""
+
+        if not metadata.is_partitioned:
+            return ()
+        result = self.executor.query(f"SHOW TABLE STATS {metadata.table.sql}")
+        normalized = [column.lower().replace(" ", "_") for column in result.columns]
+        partition_names = [column.name.lower() for column in metadata.partition_columns]
+        indexes: list[int] = []
+        for name in partition_names:
+            try:
+                indexes.append(normalized.index(name))
+            except ValueError as error:
+                raise MetadataError(
+                    f"SHOW TABLE STATS did not return partition column {name!r}"
+                ) from error
+
+        values: list[PartitionSpec] = []
+        seen: set[tuple[Any, ...]] = set()
+        for row in result.rows:
+            partition_values = tuple(row[index] for index in indexes)
+            if any(
+                str(value).strip().casefold() == "total"
+                for value in partition_values
+            ):
+                continue
+            if partition_values in seen:
+                continue
+            seen.add(partition_values)
+            values.append(
+                PartitionSpec(
+                    {
+                        column.name: value
+                        for column, value in zip(
+                            metadata.partition_columns, partition_values
+                        )
+                    }
+                )
+            )
+        return tuple(sorted(values, key=lambda item: repr(tuple(item.values.values()))))
 
     @staticmethod
     def _parse_columns(result: QueryResult, table: QualifiedTable) -> tuple[Column, ...]:

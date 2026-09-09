@@ -87,6 +87,20 @@ class JobJournal:
 
                 CREATE INDEX IF NOT EXISTS idx_recreation_recovery_state
                     ON recreation_recovery(state, retained_until);
+
+                CREATE TABLE IF NOT EXISTS recreation_partitions (
+                    job_id TEXT NOT NULL,
+                    partition_key TEXT NOT NULL,
+                    values_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    error TEXT,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (job_id, partition_key),
+                    FOREIGN KEY (job_id) REFERENCES jobs(id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_recreation_partitions_status
+                    ON recreation_partitions(job_id, status);
                 """
             )
             job_columns = {
@@ -277,6 +291,106 @@ class JobJournal:
             ).fetchone()
         return dict(row) if row else None
 
+    def register_recreation_partitions(
+        self,
+        job_id: str,
+        partitions: list[tuple[str, Mapping[str, Any]]],
+    ) -> None:
+        """Persist the partition manifest without erasing completed checkpoints."""
+
+        timestamp = _now()
+        rows = [
+            (
+                job_id,
+                partition_key,
+                json.dumps(values, ensure_ascii=False, default=str, sort_keys=True),
+                StepStatus.PENDING.value,
+                timestamp,
+            )
+            for partition_key, values in partitions
+        ]
+        if not rows:
+            return
+        with self._lock, self._connect() as connection:
+            connection.executemany(
+                """
+                INSERT INTO recreation_partitions(
+                    job_id, partition_key, values_json, status, updated_at
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(job_id, partition_key) DO NOTHING
+                """,
+                rows,
+            )
+
+    def start_recreation_partition(self, job_id: str, partition_key: str) -> None:
+        with self._lock, self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE recreation_partitions
+                SET status=?, error=NULL, updated_at=?
+                WHERE job_id=? AND partition_key=?
+                """,
+                (StepStatus.RUNNING.value, _now(), job_id, partition_key),
+            )
+
+    def finish_recreation_partition(
+        self,
+        job_id: str,
+        partition_key: str,
+        error: Optional[str] = None,
+    ) -> None:
+        status = StepStatus.FAILED if error else StepStatus.SUCCEEDED
+        with self._lock, self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE recreation_partitions
+                SET status=?, error=?, updated_at=?
+                WHERE job_id=? AND partition_key=?
+                """,
+                (status.value, error, _now(), job_id, partition_key),
+            )
+
+    def completed_recreation_partition_keys(self, job_id: str) -> set[str]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT partition_key FROM recreation_partitions
+                WHERE job_id=? AND status=?
+                """,
+                (job_id, StepStatus.SUCCEEDED.value),
+            ).fetchall()
+        return {str(row[0]) for row in rows}
+
+    def reset_recreation_partitions(self, job_id: str) -> None:
+        """Force a clean replay when the final aggregate validation fails."""
+
+        with self._lock, self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE recreation_partitions
+                SET status=?, error=NULL, updated_at=?
+                WHERE job_id=?
+                """,
+                (StepStatus.PENDING.value, _now(), job_id),
+            )
+
+    def recreation_partitions(self, job_id: str) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute(
+                """
+                SELECT partition_key, values_json, status, error, updated_at
+                FROM recreation_partitions WHERE job_id=? ORDER BY partition_key
+                """,
+                (job_id,),
+            ).fetchall()
+        values: list[dict[str, Any]] = []
+        for row in rows:
+            value = dict(row)
+            value["values"] = json.loads(value.pop("values_json"))
+            values.append(value)
+        return values
+
     def recoverable_recreations(
         self,
         *,
@@ -292,7 +406,7 @@ class JobJournal:
                 FROM jobs j
                 INNER JOIN recreation_recovery r ON r.job_id = j.id
                 WHERE j.operation=? AND j.status IN (?, ?)
-                      AND r.state NOT IN (?, ?, ?, ?)
+                      AND r.state NOT IN (?, ?, ?)
                 ORDER BY j.created_at
                 """,
                 (
@@ -302,7 +416,6 @@ class JobJournal:
                     "completed",
                     "rolled_back",
                     "aborted",
-                    "backup_removed",
                 ),
             ).fetchall()
         values = []

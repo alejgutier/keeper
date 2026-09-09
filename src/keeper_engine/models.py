@@ -72,6 +72,14 @@ class QualityLevel(StringEnum):
     STRICT = "strict"
 
 
+class RecreateMode(StringEnum):
+    """Physical copy strategy used while building the safe candidate table."""
+
+    AUTO = "auto"
+    FULL = "full"
+    PARTITIONS = "partitions"
+
+
 @dataclass(frozen=True)
 class QualifiedTable:
     database: str

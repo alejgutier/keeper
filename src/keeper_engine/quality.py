@@ -5,8 +5,9 @@ from typing import Any
 
 from .errors import QualityCheckError
 from .executor import QueryExecutor
+from .identifiers import sql_literal
 from .metadata import ImpalaMetadataReader
-from .models import QualifiedTable, QualityLevel, TableMetadata
+from .models import PartitionSpec, QualifiedTable, QualityLevel, TableMetadata
 
 
 @dataclass(frozen=True)
@@ -70,26 +71,38 @@ class DataQualityInspector:
             )
         )
 
-        source_count = self._row_count(source)
-        target_count = self._row_count(target)
-        checks.append(
-            QualityCheck(
-                name="row_count",
-                passed=source_count == target_count,
-                expected=source_count,
-                actual=target_count,
-            )
-        )
-
         if level is QualityLevel.STRICT:
             source_fingerprint = self._content_fingerprint(source, source_metadata)
             target_fingerprint = self._content_fingerprint(target, target_metadata)
+            # The first value of the strict fingerprint is COUNT(*). Reusing it
+            # avoids two additional full-table scans without weakening quality.
+            source_count = int(source_fingerprint[0])
+            target_count = int(target_fingerprint[0])
+            checks.append(
+                QualityCheck(
+                    name="row_count",
+                    passed=source_count == target_count,
+                    expected=source_count,
+                    actual=target_count,
+                )
+            )
             checks.append(
                 QualityCheck(
                     name="content_fingerprint",
                     passed=source_fingerprint == target_fingerprint,
                     expected=source_fingerprint,
                     actual=target_fingerprint,
+                )
+            )
+        else:
+            source_count = self._row_count(source)
+            target_count = self._row_count(target)
+            checks.append(
+                QualityCheck(
+                    name="row_count",
+                    passed=source_count == target_count,
+                    expected=source_count,
+                    actual=target_count,
                 )
             )
 
@@ -124,6 +137,127 @@ class DataQualityInspector:
         report.ensure_passed()
         return report
 
+    def compare_partition(
+        self,
+        source: QualifiedTable,
+        target: QualifiedTable,
+        metadata: TableMetadata,
+        partition: PartitionSpec,
+        level: QualityLevel = QualityLevel.STRICT,
+    ) -> QualityReport:
+        """Validate one isolated candidate partition before checkpointing it."""
+
+        where = self.partition_predicate(metadata, partition)
+        checks: list[QualityCheck] = []
+        if level is QualityLevel.STRICT:
+            source_fingerprint = self._content_fingerprint(
+                source, metadata, where=where
+            )
+            target_fingerprint = self._content_fingerprint(
+                target, metadata, where=where
+            )
+            checks.extend(
+                (
+                    QualityCheck(
+                        "row_count",
+                        source_fingerprint[0] == target_fingerprint[0],
+                        source_fingerprint[0],
+                        target_fingerprint[0],
+                    ),
+                    QualityCheck(
+                        "content_fingerprint",
+                        source_fingerprint == target_fingerprint,
+                        source_fingerprint,
+                        target_fingerprint,
+                    ),
+                )
+            )
+        else:
+            source_count = self._row_count(source, where=where)
+            target_count = self._row_count(target, where=where)
+            checks.append(
+                QualityCheck(
+                    "row_count",
+                    source_count == target_count,
+                    source_count,
+                    target_count,
+                )
+            )
+        report = QualityReport(source.display, target.display, tuple(checks))
+        report.ensure_passed()
+        return report
+
+    def compare_partitions(
+        self,
+        source: QualifiedTable,
+        target: QualifiedTable,
+        metadata: TableMetadata,
+        partitions: tuple[PartitionSpec, ...],
+        level: QualityLevel = QualityLevel.RAPID,
+    ) -> QualityReport:
+        """Validate a small partition group with only two aggregate queries."""
+
+        if not partitions:
+            raise QualityCheckError("Partition batch cannot be empty")
+        where = " OR ".join(
+            "({})".format(self.partition_predicate(metadata, partition))
+            for partition in partitions
+        )
+        if level is QualityLevel.STRICT:
+            source_value = self._content_fingerprint(source, metadata, where=where)
+            target_value = self._content_fingerprint(target, metadata, where=where)
+            checks = (
+                QualityCheck(
+                    "row_count",
+                    source_value[0] == target_value[0],
+                    source_value[0],
+                    target_value[0],
+                ),
+                QualityCheck(
+                    "content_fingerprint",
+                    source_value == target_value,
+                    source_value,
+                    target_value,
+                ),
+            )
+        else:
+            source_value = self._row_count(source, where=where)
+            target_value = self._row_count(target, where=where)
+            checks = (
+                QualityCheck(
+                    "row_count",
+                    source_value == target_value,
+                    source_value,
+                    target_value,
+                ),
+            )
+        report = QualityReport(source.display, target.display, checks)
+        report.ensure_passed()
+        return report
+
+    @staticmethod
+    def partition_predicate(
+        metadata: TableMetadata,
+        partition: PartitionSpec,
+    ) -> str:
+        supplied = {str(name).casefold(): value for name, value in partition.values.items()}
+        expected = {column.name.casefold() for column in metadata.partition_columns}
+        if set(supplied) != expected:
+            raise QualityCheckError(
+                "Partition keys do not match the table contract: expected={}, actual={}".format(
+                    sorted(expected), sorted(supplied)
+                )
+            )
+        predicates = []
+        for column in metadata.partition_columns:
+            value = supplied[column.name.casefold()]
+            predicates.append(
+                "{} IS NULL".format(column.sql)
+                if value is None
+                else "{}={}".format(column.sql, sql_literal(value))
+            )
+        return " AND ".join(predicates)
+
     @staticmethod
     def _schema_signature(metadata: TableMetadata) -> tuple[tuple[str, str, bool], ...]:
         return tuple(
@@ -135,8 +269,11 @@ class DataQualityInspector:
             for column in metadata.columns
         )
 
-    def _row_count(self, table: QualifiedTable) -> int:
-        result = self.executor.query(f"SELECT COUNT(*) AS row_count FROM {table.sql}")
+    def _row_count(self, table: QualifiedTable, *, where: str = "") -> int:
+        sql = f"SELECT COUNT(*) AS row_count FROM {table.sql}"
+        if where:
+            sql += f" WHERE {where}"
+        result = self.executor.query(sql)
         value = result.first_value
         if value is None:
             raise QualityCheckError(f"COUNT(*) returned no value for {table.display}")
@@ -146,6 +283,8 @@ class DataQualityInspector:
         self,
         table: QualifiedTable,
         metadata: TableMetadata,
+        *,
+        where: str = "",
     ) -> tuple[Any, ...]:
         complex_columns = [
             column.name
@@ -172,9 +311,10 @@ class DataQualityInspector:
                     ),
                 )
             )
-        result = self.executor.query(
-            "SELECT {} FROM {}".format(", ".join(expressions), table.sql)
-        )
+        sql = "SELECT {} FROM {}".format(", ".join(expressions), table.sql)
+        if where:
+            sql += " WHERE " + where
+        result = self.executor.query(sql)
         if len(result.rows) != 1:
             raise QualityCheckError(
                 "Content fingerprint returned an invalid result for {}".format(

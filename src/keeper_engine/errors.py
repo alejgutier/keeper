@@ -28,3 +28,11 @@ class RecoveryRequiredError(KeeperEngineError):
 
 class ManualRecoveryError(RecoveryRequiredError):
     """Raised when the observed catalog state is unsafe to resolve automatically."""
+
+
+class OperationCancelledError(KeeperEngineError):
+    """Raised when a user requests cancellation of an active operation."""
+
+
+class TableLockedError(RecoveryRequiredError):
+    """Raised when another Keeper instance is recreating the same table."""

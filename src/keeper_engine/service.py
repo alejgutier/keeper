@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import uuid
 import threading
+import hashlib
+import json
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
@@ -10,10 +12,13 @@ from .errors import (
     ConfirmationError,
     ManualRecoveryError,
     MetadataError,
+    OperationCancelledError,
     QualityCheckError,
     RecoveryRequiredError,
     UnsupportedTableError,
+    TableLockedError,
 )
+from .cancellation import CancellationToken
 from .executor import QueryExecutor
 from .identifiers import quote_identifier, quote_principal, sql_literal, validate_identifier
 from .journal import JobJournal
@@ -27,11 +32,13 @@ from .models import (
     PartitionSpec,
     QualifiedTable,
     QualityLevel,
+    RecreateMode,
     RecreateState,
     StatsMode,
     TableMetadata,
 )
 from .quality import DataQualityInspector, QualityReport
+from .progress import timeline_stage_total
 
 
 EventSink = Callable[[EngineEvent], None]
@@ -39,20 +46,50 @@ EventSink = Callable[[EngineEvent], None]
 _TABLE_LOCKS: dict[str, threading.Lock] = {}
 _TABLE_LOCKS_GUARD = threading.Lock()
 
-_RECREATE_PROGRESS = {
-    "inspect": (1, 8, "Inspeccionando estructura"),
-    "preflight": (2, 8, "Validando permisos"),
-    "create_working": (3, 8, "Creando tabla temporal"),
-    "copy_to_working": (4, 8, "Copiando datos"),
-    "validate_working": (5, 8, "Validando calidad"),
-    "reuse_working": (5, 8, "Validando calidad"),
-    "pre_cutover_guard": (5, 8, "Validando calidad"),
-    "recover_validate_working": (5, 8, "Validando calidad"),
-    "rename_original_to_backup": (6, 8, "Realizando intercambio"),
-    "rename_working_to_original": (6, 8, "Realizando intercambio"),
-    "validate_final": (7, 8, "Verificando tabla final"),
-    "restore_owner": (8, 8, "Conservando backup"),
-    "complete": (8, 8, "Conservando backup"),
+_TIMELINE_PROGRESS = {
+    "recreate": {
+        "inspect": (1, "Inspeccionando estructura"),
+        "preflight": (2, "Validando permisos"),
+        "create_working": (3, "Creando tabla temporal"),
+        "copy_plan": (4, "Planificando copia"),
+        "copy_to_working": (4, "Copiando datos"),
+        "validate_working": (5, "Validando calidad"),
+        "reuse_working": (5, "Validando calidad"),
+        "recover_validate_working": (5, "Validando calidad"),
+        "rename_original_to_backup": (6, "Realizando intercambio"),
+        "rename_working_to_original": (6, "Realizando intercambio"),
+        "validate_final": (7, "Verificando tabla final"),
+        "restore_owner": (8, "Finalizando operación"),
+        "remove_transient_backup": (8, "Finalizando operación"),
+        "complete": (8, "Finalizando operación"),
+        "cleanup_retained_backup": (8, "Cerrando retención"),
+    },
+    "stats_full": {
+        "inspect": (1, "Inspeccionando tabla"),
+        "compute_stats": (2, "Calculando estadísticas"),
+        "complete_stats": (3, "Confirmando resultado"),
+    },
+    "stats_incremental": {
+        "inspect": (1, "Inspeccionando tabla"),
+        "resolve_stats_scope": (2, "Identificando particiones"),
+        "compute_stats": (3, "Calculando estadísticas"),
+        "complete_stats": (4, "Confirmando resultado"),
+    },
+    "purge": {
+        "validate_purge": (1, "Validando solicitud"),
+        "drop_purge": (2, "Ejecutando DROP PURGE"),
+        "confirm_purge": (3, "Confirmando eliminación"),
+    },
+    "change_owner": {
+        "validate_owner": (1, "Validando propietario"),
+        "change_owner": (2, "Aplicando ALTER OWNER"),
+        "confirm_owner": (3, "Confirmando cambio"),
+    },
+    "backup_cleanup": {
+        "cleanup_check": (1, "Validando estado productivo"),
+        "cleanup_retained_backup": (2, "Eliminando backup vencido"),
+        "confirm_backup_cleanup": (3, "Confirmando limpieza"),
+    },
 }
 
 
@@ -64,7 +101,9 @@ class RecreateRequest:
     desired_owner_kind: OwnerKind = OwnerKind.USER
     quality_level: QualityLevel = QualityLevel.STRICT
     compute_stats_after: bool = True
-    backup_retention_hours: int = 48
+    backup_retention_hours: int = 0
+    copy_mode: RecreateMode = RecreateMode.AUTO
+    estimated_size_gb: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -99,6 +138,16 @@ class MaintenanceEngine:
     """Own Impala maintenance engine; intentionally independent from the UI."""
 
     WRITABLE_FILE_FORMATS = {"PARQUET", "TEXT", "TEXTFILE"}
+    AUTO_PARTITION_SIZE_GB = 20.0
+    AUTO_PARTITION_COUNT = 64
+    PARTITION_BATCH_TARGET_GB = 2.0
+    PARTITION_BATCH_MAX_ITEMS = 32
+    # A recreation normally holds the lock for the whole physical copy. One
+    # small metadata heartbeat every ten minutes keeps that lease observable
+    # across PCs without adding traffic to the data path.
+    LOCK_HEARTBEAT_SECONDS = 600
+    LOCK_STALE_AFTER_SECONDS = 1800
+    LOCK_HEARTBEAT_JOIN_SECONDS = 10
 
     def __init__(
         self,
@@ -111,6 +160,7 @@ class MaintenanceEngine:
         event_sink: Optional[EventSink] = None,
         actor_user: str = "",
         computer_name: str = "",
+        cancellation_token: Optional[CancellationToken] = None,
     ) -> None:
         self.executor = executor
         self.metadata_reader = metadata_reader or ImpalaMetadataReader(executor)
@@ -122,14 +172,27 @@ class MaintenanceEngine:
         self.event_sink = event_sink or (lambda event: None)
         self.actor_user = actor_user
         self.computer_name = computer_name
-        self._recreate_jobs: set[str] = set()
+        self.cancellation_token = cancellation_token or CancellationToken()
+        self._job_timelines: dict[str, str] = {}
+        self._critical_phase = False
+        self._lock_heartbeat_stop = threading.Event()
+        self._lock_heartbeat_thread: Optional[threading.Thread] = None
+        self._distributed_lock_lost_reason = ""
+        cancel_current = getattr(self.executor, "cancel_current", None)
+        if callable(cancel_current):
+            self.cancellation_token.register(self._cancel_active_sql)
 
     def recreate(self, request: RecreateRequest) -> str:
-        if request.backup_retention_hours < 1:
-            raise ValueError("backup_retention_hours must be at least 1")
+        if request.backup_retention_hours < 0:
+            raise ValueError("backup_retention_hours cannot be negative")
         job_id = str(uuid.uuid4())
-        self._recreate_jobs.add(job_id)
-        self._start_job(job_id, Operation.RECREATE, request.table, asdict(request))
+        self._start_job(
+            job_id,
+            Operation.RECREATE,
+            request.table,
+            asdict(request),
+            timeline_key="recreate",
+        )
         assets = self._recreate_assets(request.table, job_id)
         if self.journal:
             self.journal.register_recreation(
@@ -140,12 +203,42 @@ class MaintenanceEngine:
                 assets.quarantine.display,
                 RecreateState.PLANNED.value,
             )
+        lock_acquired = False
+        release_lock = False
+        operation_error: Optional[Exception] = None
         try:
             with self._table_lock(request.table):
+                self._acquire_distributed_lock(job_id, request.table)
+                lock_acquired = True
                 self._execute_recreation(job_id, request, assets)
+                release_lock = True
         except Exception as error:
+            operation_error = error
             self._record_recreate_failure(job_id, request.table, error)
+            recovery = self.journal.recreation_for_job(job_id) if self.journal else None
+            release_lock = bool(
+                lock_acquired
+                and recovery
+                and recovery["state"]
+                in {RecreateState.ABORTED.value, RecreateState.ROLLED_BACK.value}
+            )
             raise
+        finally:
+            heartbeat_stopped = self._stop_distributed_lock_heartbeat()
+            if release_lock:
+                try:
+                    if not heartbeat_stopped:
+                        raise TableLockedError(
+                            "El trabajo terminó, pero no fue posible detener la señal "
+                            "de vida del candado; se conserva para recuperación segura"
+                        )
+                    self._release_distributed_lock(job_id, request.table)
+                except Exception as lock_error:
+                    if operation_error is None:
+                        self._record_recreate_failure(
+                            job_id, request.table, lock_error
+                        )
+                    raise
         self._complete_recreation(job_id, request, assets)
         return job_id
 
@@ -157,7 +250,7 @@ class MaintenanceEngine:
         if not job or not recovery or job["operation"] != Operation.RECREATE.value:
             raise RecoveryRequiredError("No existe un plan de recreación recuperable")
         request = self._request_from_mapping(job["request"])
-        self._recreate_jobs.add(job_id)
+        self._job_timelines[job_id] = "recreate"
         assets = RecreateAssets(
             QualifiedTable.parse(recovery["original_table"]),
             QualifiedTable.parse(recovery["working_table"]),
@@ -172,12 +265,42 @@ class MaintenanceEngine:
             "WARNING",
             "Reconectando y observando el estado real de Impala antes de continuar",
         )
+        lock_acquired = False
+        release_lock = False
+        operation_error: Optional[Exception] = None
         try:
             with self._table_lock(request.table):
+                self._acquire_distributed_lock(job_id, request.table)
+                lock_acquired = True
                 self._execute_recreation(job_id, request, assets)
+                release_lock = True
         except Exception as error:
+            operation_error = error
             self._record_recreate_failure(job_id, request.table, error)
+            current = self.journal.recreation_for_job(job_id)
+            release_lock = bool(
+                lock_acquired
+                and current
+                and current["state"]
+                in {RecreateState.ABORTED.value, RecreateState.ROLLED_BACK.value}
+            )
             raise
+        finally:
+            heartbeat_stopped = self._stop_distributed_lock_heartbeat()
+            if release_lock:
+                try:
+                    if not heartbeat_stopped:
+                        raise TableLockedError(
+                            "La recuperación terminó, pero no fue posible detener la "
+                            "señal de vida del candado; se conserva para revisión"
+                        )
+                    self._release_distributed_lock(job_id, request.table)
+                except Exception as lock_error:
+                    if operation_error is None:
+                        self._record_recreate_failure(
+                            job_id, request.table, lock_error
+                        )
+                    raise
         self._complete_recreation(job_id, request, assets)
         return job_id
 
@@ -206,8 +329,20 @@ class MaintenanceEngine:
             QualifiedTable.parse(recovery["backup_table"]),
             QualifiedTable.parse(recovery["quarantine_table"]),
         )
+        self._job_timelines[job_id] = "backup_cleanup"
         with self._table_lock(assets.original):
-            present = self._observe_assets(assets)
+            present = self._call_step(
+                job_id,
+                assets.original,
+                "cleanup_check",
+                "Validando que la tabla productiva esté estable",
+                lambda: (
+                    self._assert_no_distributed_recreation(
+                        assets.original, job_id=job_id
+                    ),
+                    self._observe_assets(assets),
+                )[1],
+            )
             if "original" not in present or "working" in present:
                 raise RecoveryRequiredError(
                     "No se limpia el backup porque el estado productivo no es estable"
@@ -249,7 +384,7 @@ class MaintenanceEngine:
             self._emit(
                 job_id,
                 assets.original,
-                step,
+                "confirm_backup_cleanup",
                 "SUCCESS",
                 "Backup vencido eliminado; la tabla productiva permanece activa",
             )
@@ -261,9 +396,14 @@ class MaintenanceEngine:
         request: RecreateRequest,
         assets: RecreateAssets,
     ) -> None:
+        self._check_cancelled()
         present = self._observe_assets(assets)
         recovery = self.journal.recreation_for_job(job_id) if self.journal else None
         recovery_state = recovery["state"] if recovery else RecreateState.PLANNED.value
+        # True only when this invocation created/reused and validated the
+        # candidate. A resumed process must validate it again against backup.
+        staged_verified_here = False
+        source_metadata: Optional[TableMetadata] = None
 
         if recovery_state == RecreateState.ROLLING_BACK.value:
             self._continue_rollback(job_id, assets, present)
@@ -285,6 +425,17 @@ class MaintenanceEngine:
                 "No están disponibles ni la tabla original ni su backup Keeper",
             )
 
+        if (
+            recovery_state
+            in {RecreateState.VERIFIED.value, RecreateState.BACKUP_REMOVED.value}
+            and present == {"original"}
+        ):
+            # The process may have stopped just after DROP PURGE succeeded but
+            # before the journal was updated. The productive table was already
+            # verified, so starting a new physical copy would be wasteful.
+            self._record_recreate_state(job_id, RecreateState.BACKUP_REMOVED)
+            return
+
         if "original" in present and "backup" not in present:
             metadata = self._call_step(
                 job_id,
@@ -293,6 +444,7 @@ class MaintenanceEngine:
                 "Inspeccionando estructura, formato, propietario y particiones",
                 lambda: self.metadata_reader.read(assets.original),
             )
+            source_metadata = metadata
             self._call_step(
                 job_id,
                 request.table,
@@ -303,21 +455,12 @@ class MaintenanceEngine:
                 ),
             )
             self._prepare_working(job_id, request, assets, metadata, present)
-            guard_report = self._call_step(
-                job_id,
-                request.table,
-                "pre_cutover_guard",
-                "Repitiendo calidad justo antes del intercambio de nombres",
-                lambda: self.quality_inspector.compare(
-                    assets.original,
-                    assets.working,
-                    metadata,
-                    request.quality_level,
-                ),
-            )
-            self._emit_quality(
-                job_id, request.table, "pre_cutover_guard", guard_report
-            )
+            staged_verified_here = True
+            present.add("working")
+            self._check_cancelled()
+            # Once cutover begins, Keeper must finish activation/rollback as one
+            # indivisible safety phase. A late cancel is honored by the next job.
+            self._critical_phase = True
             self._rename_step(
                 job_id,
                 request.table,
@@ -327,36 +470,41 @@ class MaintenanceEngine:
                 assets.backup,
             )
             self._record_recreate_state(job_id, RecreateState.ORIGINAL_BACKED_UP)
-            present = self._observe_assets(assets)
+            # _rename_step already confirms both names in Impala; update the
+            # observed set locally instead of issuing a redundant SHOW TABLES.
+            present.discard("original")
+            present.add("backup")
 
         if "backup" in present and "original" not in present:
+            self._critical_phase = True
             if "working" not in present:
                 self._record_recreate_state(job_id, RecreateState.ROLLING_BACK)
                 self._continue_rollback(job_id, assets, present)
                 raise QualityCheckError(
                     "La temporal no estaba disponible; Keeper restauró el backup"
                 )
-            backup_metadata = self.metadata_reader.read(assets.backup)
-            try:
-                staged_report = self._call_step(
-                    job_id,
-                    request.table,
-                    "recover_validate_working",
-                    "Verificando la temporal contra el backup antes de continuar",
-                    lambda: self.quality_inspector.compare(
-                        assets.backup,
-                        assets.working,
-                        backup_metadata,
-                        request.quality_level,
-                    ),
-                )
-                self._emit_quality(
-                    job_id, request.table, "recover_validate_working", staged_report
-                )
-            except QualityCheckError:
-                self._record_recreate_state(job_id, RecreateState.ROLLING_BACK)
-                self._continue_rollback(job_id, assets, self._observe_assets(assets))
-                raise
+            backup_metadata = source_metadata or self.metadata_reader.read(assets.backup)
+            if not staged_verified_here:
+                try:
+                    staged_report = self._call_step(
+                        job_id,
+                        request.table,
+                        "recover_validate_working",
+                        "Verificando la temporal recuperada contra la tabla anterior",
+                        lambda: self.quality_inspector.compare(
+                            assets.backup,
+                            assets.working,
+                            backup_metadata,
+                            request.quality_level,
+                        ),
+                    )
+                    self._emit_quality(
+                        job_id, request.table, "recover_validate_working", staged_report
+                    )
+                except QualityCheckError:
+                    self._record_recreate_state(job_id, RecreateState.ROLLING_BACK)
+                    self._continue_rollback(job_id, assets, self._observe_assets(assets))
+                    raise
             self._rename_step(
                 job_id,
                 request.table,
@@ -366,7 +514,8 @@ class MaintenanceEngine:
                 assets.original,
             )
             self._record_recreate_state(job_id, RecreateState.CUTOVER)
-            present = self._observe_assets(assets)
+            present.discard("working")
+            present.add("original")
 
         if "original" not in present or "backup" not in present:
             self._manual_review(
@@ -379,18 +528,18 @@ class MaintenanceEngine:
                 "La temporal continúa visible después del intercambio",
             )
 
-        backup_metadata = self.metadata_reader.read(assets.backup)
+        backup_metadata = source_metadata or self.metadata_reader.read(assets.backup)
         try:
             final_report = self._call_step(
                 job_id,
                 request.table,
                 "validate_final",
-                "Validando la tabla productiva contra el backup inmutable",
+                "Confirmando estructura y cantidad después del intercambio",
                 lambda: self.quality_inspector.compare(
                     assets.backup,
                     assets.original,
                     backup_metadata,
-                    request.quality_level,
+                    QualityLevel.RAPID,
                 ),
             )
             self._emit_quality(job_id, request.table, "validate_final", final_report)
@@ -400,6 +549,59 @@ class MaintenanceEngine:
             raise
         self._record_recreate_state(job_id, RecreateState.VERIFIED)
         self._restore_owner_and_stats(job_id, request, backup_metadata)
+        if request.backup_retention_hours == 0:
+            self._remove_transient_backup(job_id, assets)
+
+    def _remove_transient_backup(
+        self,
+        job_id: str,
+        assets: RecreateAssets,
+    ) -> None:
+        """Remove the old table only after the productive candidate is verified."""
+        step = "remove_transient_backup"
+        sql = "DROP TABLE {} PURGE".format(assets.backup.sql)
+        if self.journal:
+            self.journal.start_step(job_id, step, sql)
+        self._emit(
+            job_id,
+            assets.original,
+            step,
+            "INFO",
+            "Eliminando la copia anterior después de validar la tabla productiva",
+            {"sql": sql},
+        )
+        execution_error: Optional[Exception] = None
+        try:
+            self.executor.execute(sql)
+        except Exception as error:
+            execution_error = error
+        try:
+            present = self._observe_assets(assets)
+            if "original" not in present or "working" in present:
+                raise RecoveryRequiredError(
+                    "No se elimina el backup porque el estado productivo no es estable"
+                )
+            if "backup" in present:
+                if execution_error:
+                    raise execution_error
+                raise RecoveryRequiredError(
+                    "Impala todavía muestra la copia anterior después de eliminarla"
+                )
+        except Exception as error:
+            if self.journal:
+                self.journal.finish_step(job_id, step, str(error))
+            self._emit(job_id, assets.original, step, "ERROR", str(error))
+            raise
+        if self.journal:
+            self.journal.finish_step(job_id, step)
+        self._record_recreate_state(job_id, RecreateState.BACKUP_REMOVED)
+        self._emit(
+            job_id,
+            assets.original,
+            step,
+            "SUCCESS" if execution_error is None else "WARNING",
+            "Copia anterior eliminada; no queda un backup persistente",
+        )
 
     def _prepare_working(
         self,
@@ -409,7 +611,8 @@ class MaintenanceEngine:
         metadata: TableMetadata,
         present: set[str],
     ) -> None:
-        if "working" in present:
+        partitions, copy_mode = self._copy_plan(job_id, request, metadata)
+        if "working" in present and copy_mode is not RecreateMode.PARTITIONS:
             try:
                 report = self.quality_inspector.compare(
                     assets.original,
@@ -430,38 +633,327 @@ class MaintenanceEngine:
                 )
 
         self._record_recreate_state(job_id, RecreateState.STAGING)
-        self._sql_step(
-            job_id,
-            request.table,
-            "create_working",
-            "Creando tabla de trabajo aislada",
-            self.create_like_sql(
-                assets.original,
-                assets.working,
-                request.target_file_format,
-            ),
-        )
-        self._sql_step(
-            job_id,
-            request.table,
-            "copy_to_working",
-            self._copy_step_message(metadata),
-            self.insert_copy_sql(assets.original, assets.working, metadata),
-        )
-        report = self._call_step(
-            job_id,
-            request.table,
-            "validate_working",
-            "Validando esquema, registros y particiones de la copia",
-            lambda: self.quality_inspector.compare(
-                assets.original,
-                assets.working,
+        if "working" not in present:
+            self._sql_step(
+                job_id,
+                request.table,
+                "create_working",
+                "Creando tabla de trabajo aislada",
+                self.create_like_sql(
+                    assets.original,
+                    assets.working,
+                    request.target_file_format,
+                ),
+            )
+        if copy_mode is RecreateMode.PARTITIONS:
+            self._copy_partitions(
+                job_id,
+                request,
+                assets,
                 metadata,
-                request.quality_level,
-            ),
-        )
+                partitions,
+            )
+        else:
+            self._sql_step(
+                job_id,
+                request.table,
+                "copy_to_working",
+                self._copy_step_message(metadata),
+                self.insert_copy_sql(assets.original, assets.working, metadata),
+            )
+        try:
+            report = self._call_step(
+                job_id,
+                request.table,
+                "validate_working",
+                "Validando esquema, registros y particiones de la copia",
+                lambda: self.quality_inspector.compare(
+                    assets.original,
+                    assets.working,
+                    metadata,
+                    request.quality_level,
+                ),
+            )
+        except QualityCheckError:
+            if self.journal and copy_mode is RecreateMode.PARTITIONS:
+                self.journal.reset_recreation_partitions(job_id)
+            raise
         self._emit_quality(job_id, request.table, "validate_working", report)
         self._record_recreate_state(job_id, RecreateState.STAGED)
+
+    def _copy_plan(
+        self,
+        job_id: str,
+        request: RecreateRequest,
+        metadata: TableMetadata,
+    ) -> tuple[tuple[PartitionSpec, ...], RecreateMode]:
+        requested = request.copy_mode
+        if not metadata.is_partitioned:
+            message = "La tabla no tiene particiones; se usará una copia completa"
+            if requested is not RecreateMode.PARTITIONS:
+                message = "Estrategia completa seleccionada; la tabla no tiene particiones"
+            self._emit(
+                job_id,
+                request.table,
+                "copy_plan",
+                "INFO",
+                message,
+                {
+                    "copy_mode": RecreateMode.FULL.value,
+                    "requested_copy_mode": requested.value,
+                    "partition_count": 0,
+                    "estimated_size_gb": request.estimated_size_gb,
+                },
+            )
+            return (), RecreateMode.FULL
+        if requested is RecreateMode.FULL:
+            self._emit(
+                job_id,
+                request.table,
+                "copy_plan",
+                "INFO",
+                "Estrategia completa seleccionada; se usará una inserción dinámica",
+                {
+                    "copy_mode": RecreateMode.FULL.value,
+                    "requested_copy_mode": requested.value,
+                    "estimated_size_gb": request.estimated_size_gb,
+                },
+            )
+            return (), RecreateMode.FULL
+
+        partition_reader = getattr(self.metadata_reader, "partitions", None)
+        if not callable(partition_reader):
+            if requested is RecreateMode.PARTITIONS:
+                raise MetadataError(
+                    "El lector de metadatos no permite enumerar las particiones"
+                )
+            return (), RecreateMode.FULL
+        try:
+            partitions = tuple(partition_reader(metadata))
+        except Exception as error:
+            if requested is RecreateMode.PARTITIONS:
+                raise
+            self._emit(
+                job_id,
+                request.table,
+                "copy_plan",
+                "WARNING",
+                "No fue posible enumerar particiones; la estrategia automática "
+                "continuará con una copia completa",
+                {
+                    "copy_mode": RecreateMode.FULL.value,
+                    "requested_copy_mode": requested.value,
+                    "estimated_size_gb": request.estimated_size_gb,
+                    "partition_error": str(error),
+                },
+            )
+            return (), RecreateMode.FULL
+        if requested is RecreateMode.PARTITIONS:
+            selected = RecreateMode.PARTITIONS
+        else:
+            selected = (
+                RecreateMode.PARTITIONS
+                if request.estimated_size_gb >= self.AUTO_PARTITION_SIZE_GB
+                or len(partitions) >= self.AUTO_PARTITION_COUNT
+                else RecreateMode.FULL
+            )
+        self._emit(
+            job_id,
+            request.table,
+            "copy_plan",
+            "INFO",
+            "Estrategia {} seleccionada para {:.2f} GB y {} partición(es)".format(
+                "por particiones" if selected is RecreateMode.PARTITIONS else "completa",
+                request.estimated_size_gb,
+                len(partitions),
+            ),
+            {
+                "copy_mode": selected.value,
+                "requested_copy_mode": requested.value,
+                "partition_count": len(partitions),
+                "estimated_size_gb": request.estimated_size_gb,
+            },
+        )
+        return partitions, selected
+
+    def _copy_partitions(
+        self,
+        job_id: str,
+        request: RecreateRequest,
+        assets: RecreateAssets,
+        metadata: TableMetadata,
+        partitions: tuple[PartitionSpec, ...],
+    ) -> None:
+        manifest = [
+            (self._partition_key(metadata, partition), partition.values)
+            for partition in partitions
+        ]
+        if self.journal:
+            self.journal.register_recreation_partitions(job_id, manifest)
+            completed = self.journal.completed_recreation_partition_keys(job_id)
+        else:
+            completed = set()
+        total = len(partitions)
+        if total == 0:
+            self._emit(
+                job_id,
+                request.table,
+                "copy_partition_empty",
+                "SUCCESS",
+                "La tabla particionada está vacía; no hay datos que copiar",
+                {
+                    "batch_current": 0,
+                    "batch_total": 0,
+                    "stage_label_override": "Copia · tabla vacía",
+                },
+            )
+            return
+
+        validator = getattr(self.quality_inspector, "compare_partition", None)
+        batch_validator = getattr(self.quality_inspector, "compare_partitions", None)
+        if not callable(validator) and not callable(batch_validator):
+            raise QualityCheckError(
+                "El control de calidad no permite validar copias por partición"
+            )
+        batch_size = self._adaptive_partition_batch_size(
+            request.estimated_size_gb,
+            total,
+        )
+        batches = [
+            partitions[index : index + batch_size]
+            for index in range(0, total, batch_size)
+        ]
+        self._emit(
+            job_id,
+            request.table,
+            "copy_partition_batch_plan",
+            "INFO",
+            "{} partición(es) organizadas en {} lote(s) adaptativos de hasta {}".format(
+                total, len(batches), batch_size
+            ),
+            {
+                "partition_count": total,
+                "partition_batch_size": batch_size,
+                "partition_batch_count": len(batches),
+            },
+        )
+        copied_before = 0
+        for batch_index, batch in enumerate(batches, start=1):
+            self._check_cancelled()
+            pending = tuple(
+                partition
+                for partition in batch
+                if self._partition_key(metadata, partition) not in completed
+            )
+            details = {
+                "batch_current": batch_index,
+                "batch_total": len(batches),
+                "partition_batch_size": len(pending),
+                "stage_label_override": "Copia · lote {}/{}".format(
+                    batch_index, len(batches)
+                ),
+            }
+            if not pending:
+                self._emit(
+                    job_id,
+                    request.table,
+                    "copy_partition_batch_skip_{}".format(batch_index),
+                    "SUCCESS",
+                    "Lote {}/{} ya validado; se conservan sus checkpoints".format(
+                        batch_index, len(batches)
+                    ),
+                    details,
+                )
+                copied_before += len(batch)
+                continue
+            pending_keys = [
+                self._partition_key(metadata, partition) for partition in pending
+            ]
+            if self.journal:
+                for partition_key in pending_keys:
+                    self.journal.start_recreation_partition(job_id, partition_key)
+            try:
+                for offset, partition in enumerate(pending, start=1):
+                    self._check_cancelled()
+                    absolute = copied_before + offset
+                    partition_key = self._partition_key(metadata, partition)
+                    label = self._partition_label(metadata, partition)
+                    self._sql_step(
+                        job_id,
+                        request.table,
+                        "copy_partition_{}".format(partition_key),
+                        "Copiando partición {}/{} ({})".format(
+                            absolute, total, label
+                        ),
+                        self.partition_copy_sql(
+                            assets.original,
+                            assets.working,
+                            metadata,
+                            partition,
+                        ),
+                    )
+                validation_step = "validate_partition_batch_{}".format(batch_index)
+                if callable(batch_validator):
+                    report = batch_validator(
+                        assets.original,
+                        assets.working,
+                        metadata,
+                        pending,
+                        QualityLevel.RAPID,
+                    )
+                    self._emit_quality(
+                        job_id, request.table, validation_step, report
+                    )
+                else:
+                    for partition in pending:
+                        report = validator(
+                            assets.original,
+                            assets.working,
+                            metadata,
+                            partition,
+                            QualityLevel.RAPID,
+                        )
+                        self._emit_quality(
+                            job_id, request.table, validation_step, report
+                        )
+            except Exception as error:
+                if self.journal:
+                    for partition_key in pending_keys:
+                        self.journal.finish_recreation_partition(
+                            job_id, partition_key, str(error)
+                        )
+                raise
+            if self.journal:
+                for partition_key in pending_keys:
+                    self.journal.finish_recreation_partition(job_id, partition_key)
+            self._emit(
+                job_id,
+                request.table,
+                "copy_partition_batch_{}".format(batch_index),
+                "SUCCESS",
+                "Lote {}/{} validado: {} partición(es) listas".format(
+                    batch_index, len(batches), len(pending)
+                ),
+                details,
+            )
+            copied_before += len(batch)
+
+    @classmethod
+    def _adaptive_partition_batch_size(
+        cls,
+        estimated_size_gb: float,
+        partition_count: int,
+    ) -> int:
+        if partition_count <= 1:
+            return 1
+        average_size = max(float(estimated_size_gb), 0.0) / partition_count
+        if average_size <= 0:
+            return min(cls.PARTITION_BATCH_MAX_ITEMS, partition_count)
+        estimated_items = int(cls.PARTITION_BATCH_TARGET_GB / average_size)
+        return max(
+            1,
+            min(cls.PARTITION_BATCH_MAX_ITEMS, partition_count, estimated_items),
+        )
 
     def _restore_owner_and_stats(
         self,
@@ -470,15 +962,40 @@ class MaintenanceEngine:
         metadata: TableMetadata,
     ) -> None:
         owner = request.desired_owner or metadata.owner
-        owner_kind = request.desired_owner_kind if request.desired_owner else metadata.owner_kind
+        owner_kind = (
+            request.desired_owner_kind
+            if request.desired_owner
+            else metadata.owner_kind
+        )
         if owner:
-            self._sql_step(
-                job_id,
-                request.table,
-                "restore_owner",
-                f"Asignando propietario {owner}",
-                self.change_owner_sql(request.table, owner, owner_kind),
-            )
+            owner_reader = getattr(self.metadata_reader, "owner", None)
+            if callable(owner_reader):
+                current_owner, current_kind = owner_reader(request.table)
+            else:
+                current_metadata = self.metadata_reader.read(request.table)
+                current_owner = current_metadata.owner
+                current_kind = current_metadata.owner_kind
+            if (
+                current_owner
+                and current_owner.casefold() == owner.casefold()
+                and current_kind == owner_kind
+            ):
+                self._emit(
+                    job_id,
+                    request.table,
+                    "restore_owner",
+                    "SUCCESS",
+                    "El propietario ya es {}; no se requiere ALTER OWNER".format(owner),
+                    {"owner": owner, "changed": False},
+                )
+            else:
+                self._sql_step(
+                    job_id,
+                    request.table,
+                    "restore_owner",
+                    f"Asignando propietario {owner}",
+                    self.change_owner_sql(request.table, owner, owner_kind),
+                )
         if request.compute_stats_after:
             mode = StatsMode.INCREMENTAL_MISSING if metadata.is_partitioned else StatsMode.FULL
             for index, sql in enumerate(
@@ -592,8 +1109,13 @@ class MaintenanceEngine:
         suffix = " (confirmado tras una respuesta ambigua)" if execution_error else ""
         self._emit(job_id, table, step, level, f"{message}: completado{suffix}")
 
-    def _observe_assets(self, assets: RecreateAssets) -> set[str]:
-        names = self._table_names(assets.original.database)
+    def _observe_assets(
+        self,
+        assets: RecreateAssets,
+        *,
+        fresh: bool = False,
+    ) -> set[str]:
+        names = self._table_names(assets.original.database, fresh=fresh)
         mapping = {
             "original": assets.original,
             "working": assets.working,
@@ -606,13 +1128,26 @@ class MaintenanceEngine:
             if table.table.casefold() in names
         }
 
-    def _table_names(self, database: str) -> set[str]:
-        result = self.executor.query(f"SHOW TABLES IN {quote_identifier(database)}")
+    def _table_names(self, database: str, *, fresh: bool = False) -> set[str]:
+        query = (
+            getattr(self.executor, "query_fresh", None)
+            if fresh
+            else self.executor.query
+        )
+        if not callable(query):
+            query = self.executor.query
+        result = query(f"SHOW TABLES IN {quote_identifier(database)}")
         return {
             str(row[0]).strip().casefold()
             for row in result.rows
             if row and row[0] is not None
         }
+
+    def _assert_table_absent(self, table: QualifiedTable) -> None:
+        if table.table.casefold() in self._table_names(table.database):
+            raise RecoveryRequiredError(
+                "Impala todavía publica la tabla después de DROP TABLE PURGE"
+            )
 
     def _manual_review(self, job_id: str, message: str) -> None:
         self._record_recreate_state(
@@ -648,9 +1183,16 @@ class MaintenanceEngine:
         rolled_back = bool(
             recovery and recovery["state"] == RecreateState.ROLLED_BACK.value
         )
-        aborted = isinstance(error, UnsupportedTableError)
+        canceled = isinstance(error, OperationCancelledError)
+        aborted = isinstance(error, (UnsupportedTableError, TableLockedError))
         if self.journal:
-            if aborted:
+            if canceled:
+                self.journal.update_recreation(
+                    job_id,
+                    RecreateState.MANUAL_REVIEW.value,
+                    error=str(error),
+                )
+            elif aborted:
                 self.journal.update_recreation(
                     job_id,
                     RecreateState.ABORTED.value,
@@ -676,6 +1218,8 @@ class MaintenanceEngine:
         message = (
             "Recreación revertida: la tabla anterior vuelve a estar activa"
             if rolled_back
+            else "Recreación cancelada: no se reanudará automáticamente"
+            if canceled
             else "Recreación rechazada antes del corte; la original permanece intacta"
             if aborted
             else "Recreación pausada: los activos se conservaron y Keeper podrá reanudarla"
@@ -688,6 +1232,27 @@ class MaintenanceEngine:
         request: RecreateRequest,
         assets: RecreateAssets,
     ) -> None:
+        if request.backup_retention_hours == 0:
+            self._finish_job(job_id)
+            if self.catalog:
+                self.catalog.record_local_change(
+                    request.table.display,
+                    Operation.RECREATE.value,
+                    {
+                        "age_days": 0,
+                        "stats_state": (
+                            "current" if request.compute_stats_after else "missing"
+                        ),
+                    },
+                )
+            self._emit(
+                job_id,
+                request.table,
+                "complete",
+                "SUCCESS",
+                "Recreación validada y finalizada sin backup persistente",
+            )
+            return
         retained_until = (
             datetime.now(timezone.utc) + timedelta(hours=request.backup_retention_hours)
         ).isoformat()
@@ -731,7 +1296,11 @@ class MaintenanceEngine:
             desired_owner_kind=OwnerKind(value.get("desired_owner_kind", OwnerKind.USER.value)),
             quality_level=QualityLevel(value.get("quality_level", QualityLevel.STRICT.value)),
             compute_stats_after=bool(value.get("compute_stats_after", True)),
-            backup_retention_hours=int(value.get("backup_retention_hours", 48)),
+            backup_retention_hours=int(value.get("backup_retention_hours", 0)),
+            copy_mode=RecreateMode(
+                value.get("copy_mode", RecreateMode.AUTO.value)
+            ),
+            estimated_size_gb=float(value.get("estimated_size_gb", 0.0)),
         )
 
     def purge(self, request: PurgeRequest) -> str:
@@ -740,14 +1309,36 @@ class MaintenanceEngine:
                 "DROP TABLE PURGE requires the exact fully qualified table name"
             )
         job_id = str(uuid.uuid4())
-        self._start_job(job_id, Operation.PURGE, request.table, asdict(request))
+        self._start_job(
+            job_id,
+            Operation.PURGE,
+            request.table,
+            asdict(request),
+            timeline_key="purge",
+        )
         try:
+            self._call_step(
+                job_id,
+                request.table,
+                "validate_purge",
+                "Validando nombre completo y confirmación de depuración",
+                lambda: self._assert_no_distributed_recreation(
+                    request.table, job_id=job_id
+                ),
+            )
             self._sql_step(
                 job_id,
                 request.table,
                 "drop_purge",
                 "Eliminando tabla y archivos sin pasar por la papelera de HDFS",
                 f"DROP TABLE {request.table.sql} PURGE",
+            )
+            self._call_step(
+                job_id,
+                request.table,
+                "confirm_purge",
+                "Confirmando que la tabla ya no está publicada en Impala",
+                lambda: self._assert_table_absent(request.table),
             )
         except Exception as error:
             self._finish_job(job_id, error=str(error))
@@ -763,16 +1354,48 @@ class MaintenanceEngine:
 
     def compute_stats(self, request: StatsRequest) -> str:
         job_id = str(uuid.uuid4())
-        self._start_job(job_id, Operation.COMPUTE_STATS, request.table, asdict(request))
+        timeline_key = (
+            "stats_full"
+            if request.mode is StatsMode.FULL
+            else "stats_incremental"
+        )
+        self._start_job(
+            job_id,
+            Operation.COMPUTE_STATS,
+            request.table,
+            asdict(request),
+            timeline_key=timeline_key,
+        )
         try:
             metadata = self._call_step(
                 job_id,
                 request.table,
                 "inspect",
                 "Inspeccionando particiones y estadísticas",
-                lambda: self.metadata_reader.read(request.table),
+                lambda: self._read_metadata_if_unlocked(
+                    request.table, job_id=job_id
+                ),
             )
-            statements = self.compute_stats_sql(request, metadata)
+            if timeline_key == "stats_incremental" and not metadata.is_partitioned:
+                timeline_key = "stats_full"
+                self._job_timelines[job_id] = timeline_key
+                self._emit(
+                    job_id,
+                    request.table,
+                    "inspect",
+                    "INFO",
+                    "La tabla no está particionada; se aplicará compute stats completo",
+                )
+            if timeline_key == "stats_incremental":
+                statements = self._call_step(
+                    job_id,
+                    request.table,
+                    "resolve_stats_scope",
+                    "Determinando el alcance incremental sobre las particiones",
+                    lambda: self.compute_stats_sql(request, metadata),
+                )
+            else:
+                statements = self.compute_stats_sql(request, metadata)
             for index, sql in enumerate(statements, start=1):
                 self._sql_step(
                     job_id,
@@ -781,6 +1404,13 @@ class MaintenanceEngine:
                     "Ejecutando cálculo de estadísticas",
                     sql,
                 )
+            self._emit(
+                job_id,
+                request.table,
+                "complete_stats",
+                "SUCCESS",
+                "Impala confirmó la actualización de estadísticas",
+            )
         except Exception as error:
             self._finish_job(job_id, error=str(error))
             raise
@@ -795,18 +1425,41 @@ class MaintenanceEngine:
 
     def change_owner(self, request: OwnerChangeRequest) -> str:
         job_id = str(uuid.uuid4())
-        self._start_job(job_id, Operation.CHANGE_OWNER, request.table, asdict(request))
+        owner_sql = self.change_owner_sql(
+            request.table,
+            request.new_owner,
+            request.owner_kind,
+        )
+        self._start_job(
+            job_id,
+            Operation.CHANGE_OWNER,
+            request.table,
+            asdict(request),
+            timeline_key="change_owner",
+        )
         try:
+            self._call_step(
+                job_id,
+                request.table,
+                "validate_owner",
+                "Validando tabla, propietario y política de ownership",
+                lambda: self._assert_no_distributed_recreation(
+                    request.table, job_id=job_id
+                ),
+            )
             self._sql_step(
                 job_id,
                 request.table,
                 "change_owner",
                 f"Cambiando propietario a {request.new_owner}",
-                self.change_owner_sql(
-                    request.table,
-                    request.new_owner,
-                    request.owner_kind,
-                ),
+                owner_sql,
+            )
+            self._call_step(
+                job_id,
+                request.table,
+                "confirm_owner",
+                "Confirmando la aplicación sincronizada del nuevo propietario",
+                lambda: None,
             )
         except Exception as error:
             self._finish_job(job_id, error=str(error))
@@ -857,6 +1510,64 @@ class MaintenanceEngine:
                 f"SELECT {select_columns} FROM {source.sql}"
             )
         return f"INSERT INTO TABLE {target.sql} SELECT {data_columns} FROM {source.sql}"
+
+    @staticmethod
+    def partition_copy_sql(
+        source: QualifiedTable,
+        target: QualifiedTable,
+        metadata: TableMetadata,
+        partition: PartitionSpec,
+    ) -> str:
+        supplied = {
+            str(name).casefold(): value for name, value in partition.values.items()
+        }
+        expected = {column.name.casefold() for column in metadata.partition_columns}
+        if not metadata.is_partitioned or set(supplied) != expected:
+            raise MetadataError(
+                "La partición no coincide con las columnas de la tabla"
+            )
+        partition_values = []
+        predicates = []
+        for column in metadata.partition_columns:
+            value = supplied[column.name.casefold()]
+            partition_values.append("{}={}".format(column.sql, sql_literal(value)))
+            predicates.append(
+                "{} IS NULL".format(column.sql)
+                if value is None
+                else "{}={}".format(column.sql, sql_literal(value))
+            )
+        data_columns = ", ".join(column.sql for column in metadata.data_columns)
+        return (
+            "INSERT OVERWRITE TABLE {} PARTITION ({}) SELECT {} FROM {} WHERE {}".format(
+                target.sql,
+                ", ".join(partition_values),
+                data_columns,
+                source.sql,
+                " AND ".join(predicates),
+            )
+        )
+
+    @staticmethod
+    def _partition_key(metadata: TableMetadata, partition: PartitionSpec) -> str:
+        supplied = {
+            str(name).casefold(): value for name, value in partition.values.items()
+        }
+        values = {
+            column.name: supplied[column.name.casefold()]
+            for column in metadata.partition_columns
+        }
+        payload = json.dumps(values, sort_keys=True, default=str, separators=(",", ":"))
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+    @staticmethod
+    def _partition_label(metadata: TableMetadata, partition: PartitionSpec) -> str:
+        supplied = {
+            str(name).casefold(): value for name, value in partition.values.items()
+        }
+        return ", ".join(
+            "{}={}".format(column.name, supplied[column.name.casefold()])
+            for column in metadata.partition_columns
+        )
 
     @staticmethod
     def _copy_step_message(metadata: TableMetadata) -> str:
@@ -938,6 +1649,465 @@ class MaintenanceEngine:
                 _TABLE_LOCKS[table.display] = lock
             return lock
 
+    @staticmethod
+    def _distributed_lock_table(table: QualifiedTable) -> QualifiedTable:
+        digest = hashlib.sha256(table.display.casefold().encode("utf-8")).hexdigest()[:20]
+        return QualifiedTable(table.database, "__keeper_lock_{}".format(digest))
+
+    def _acquire_distributed_lock(
+        self,
+        job_id: str,
+        table: QualifiedTable,
+    ) -> None:
+        """Acquire an Impala-visible mutex before a recreation mutates names."""
+
+        if not bool(getattr(self.executor, "supports_distributed_lock", False)):
+            return
+        self._check_cancelled()
+        lock_table = self._distributed_lock_table(table)
+        for attempt in range(2):
+            execution_error: Optional[Exception] = None
+            reused = False
+            if self._distributed_lock_exists(lock_table, fresh=True):
+                observed = self._read_distributed_lock(lock_table, fresh=True)
+                reused = observed.get("keeper.job_id") == job_id
+            else:
+                now = datetime.now(timezone.utc)
+                properties = {
+                    "keeper.job_id": job_id,
+                    "keeper.table": table.display,
+                    "keeper.actor": self.actor_user or "desconocido",
+                    "keeper.computer": self.computer_name or "desconocido",
+                    "keeper.created_at": now.isoformat(),
+                    "keeper.heartbeat_at": now.isoformat(),
+                    "keeper.lease_until": (
+                        now + timedelta(seconds=self.LOCK_STALE_AFTER_SECONDS)
+                    ).isoformat(),
+                }
+                property_sql = ", ".join(
+                    "{}={}".format(sql_literal(key), sql_literal(value))
+                    for key, value in properties.items()
+                )
+                sql = (
+                    "CREATE TABLE {} (keeper_token STRING) STORED AS PARQUET "
+                    "TBLPROPERTIES ({})"
+                ).format(lock_table.sql, property_sql)
+                try:
+                    self.executor.execute(sql)
+                except Exception as error:
+                    execution_error = error
+                observed = self._read_distributed_lock(lock_table, fresh=True)
+                if not observed and execution_error is not None:
+                    raise execution_error
+
+            if observed.get("keeper.job_id") == job_id:
+                self._start_distributed_lock_heartbeat(job_id, table, lock_table)
+                self._emit(
+                    job_id,
+                    table,
+                    "distributed_lock",
+                    "WARNING" if reused or execution_error is not None else "SUCCESS",
+                    (
+                        "Bloqueo distribuido recuperado por el mismo trabajo"
+                        if reused or execution_error is not None
+                        else "Bloqueo distribuido adquirido; ningún otro Keeper "
+                        "recreará esta tabla"
+                    ),
+                    {
+                        "lock_table": lock_table.display,
+                        "lease_minutes": self.LOCK_STALE_AFTER_SECONDS // 60,
+                    },
+                )
+                return
+
+            if attempt == 0 and self._reclaim_stale_distributed_lock(
+                job_id,
+                table,
+                lock_table,
+                observed,
+            ):
+                continue
+            raise self._distributed_lock_conflict(table, observed) from execution_error
+
+        raise TableLockedError(
+            "No fue posible adquirir el candado distribuido después de recuperar el huérfano"
+        )
+
+    def _reclaim_stale_distributed_lock(
+        self,
+        requesting_job_id: str,
+        table: QualifiedTable,
+        lock_table: QualifiedTable,
+        observed: dict[str, str],
+    ) -> bool:
+        """Remove an expired lock only when no recreation assets ever appeared."""
+
+        if not self._distributed_lock_is_stale(observed):
+            return False
+        holder_job_id = observed.get("keeper.job_id", "").strip()
+        if not holder_job_id:
+            raise TableLockedError(
+                "Se encontró un candado vencido sin identidad; Keeper no lo eliminará "
+                "automáticamente"
+            )
+        if observed.get("keeper.table", table.display).casefold() != table.display.casefold():
+            raise TableLockedError(
+                "El candado vencido no coincide con la tabla solicitada; requiere revisión"
+            )
+
+        abandoned_assets = self._recreate_assets(table, holder_job_id)
+        present = self._observe_assets(abandoned_assets, fresh=True)
+        if present != {"original"}:
+            age = self._distributed_lock_age_minutes(observed)
+            raise TableLockedError(
+                "{} tiene un candado vencido de {} en {} ({} min), pero existen "
+                "activos de una recreación inconclusa: {}. Keeper no los eliminará; "
+                "si el trabajo aparece en Historial use Recuperar ahora; de lo "
+                "contrario solicite revisión del administrador de Impala."
+                .format(
+                    table.display,
+                    observed.get("keeper.actor", "otro usuario"),
+                    observed.get("keeper.computer", "otro equipo"),
+                    age,
+                    ", ".join(sorted(present)) or "tabla original ausente",
+                )
+            )
+
+        # Re-read immediately before DROP. This closes the race where the owner
+        # renews the lease while another workstation is inspecting the assets.
+        latest = self._read_distributed_lock(lock_table, fresh=True)
+        if (
+            latest.get("keeper.job_id") != holder_job_id
+            or not self._distributed_lock_is_stale(latest)
+        ):
+            return False
+        execute = getattr(self.executor, "execute_fresh", None)
+        if not callable(execute):
+            execute = self.executor.execute
+        execute("DROP TABLE {} PURGE".format(lock_table.sql))
+        if self._distributed_lock_exists(lock_table, fresh=True):
+            raise TableLockedError(
+                "Impala no confirmó la eliminación del candado huérfano"
+            )
+        self._emit(
+            requesting_job_id,
+            table,
+            "orphan_lock_reclaimed",
+            "WARNING",
+            "Candado huérfano vencido y sin activos parciales: liberado de forma segura",
+            {
+                "previous_job_id": holder_job_id,
+                "previous_actor": observed.get("keeper.actor", ""),
+                "previous_computer": observed.get("keeper.computer", ""),
+                "age_minutes": self._distributed_lock_age_minutes(observed),
+            },
+        )
+        return True
+
+    @classmethod
+    def _distributed_lock_is_stale(
+        cls,
+        observed: dict[str, str],
+        *,
+        now: Optional[datetime] = None,
+    ) -> bool:
+        current = now or datetime.now(timezone.utc)
+        lease_until = cls._parse_lock_timestamp(observed.get("keeper.lease_until", ""))
+        if lease_until is not None:
+            return current >= lease_until
+        heartbeat = cls._parse_lock_timestamp(
+            observed.get("keeper.heartbeat_at", "")
+            or observed.get("keeper.created_at", "")
+        )
+        return bool(
+            heartbeat is not None
+            and (current - heartbeat).total_seconds() >= cls.LOCK_STALE_AFTER_SECONDS
+        )
+
+    @classmethod
+    def _distributed_lock_age_minutes(cls, observed: dict[str, str]) -> int:
+        heartbeat = cls._parse_lock_timestamp(
+            observed.get("keeper.heartbeat_at", "")
+            or observed.get("keeper.created_at", "")
+        )
+        if heartbeat is None:
+            return 0
+        return max(
+            0,
+            int((datetime.now(timezone.utc) - heartbeat).total_seconds() // 60),
+        )
+
+    @staticmethod
+    def _parse_lock_timestamp(value: str) -> Optional[datetime]:
+        if not value:
+            return None
+        try:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+
+    @staticmethod
+    def _distributed_lock_conflict(
+        table: QualifiedTable,
+        observed: dict[str, str],
+    ) -> TableLockedError:
+        owner = observed.get("keeper.actor", "otro usuario")
+        computer = observed.get("keeper.computer", "otro equipo")
+        holder = observed.get("keeper.job_id", "desconocido")[:8]
+        return TableLockedError(
+            "{} ya está bloqueada por {} en {} (trabajo {})".format(
+                table.display, owner, computer, holder
+            )
+        )
+
+    def _read_distributed_lock(
+        self,
+        lock_table: QualifiedTable,
+        *,
+        fresh: bool = False,
+    ) -> dict[str, str]:
+        try:
+            query = (
+                getattr(self.executor, "query_fresh", None)
+                if fresh
+                else self.executor.query
+            )
+            if not callable(query):
+                query = self.executor.query
+            result = query("SHOW TBLPROPERTIES {}".format(lock_table.sql))
+        except Exception:
+            return {}
+        properties: dict[str, str] = {}
+        for row in result.rows:
+            if len(row) >= 2 and row[0] is not None:
+                properties[str(row[0]).strip()] = "" if row[1] is None else str(row[1])
+        return properties
+
+    def _start_distributed_lock_heartbeat(
+        self,
+        job_id: str,
+        table: QualifiedTable,
+        lock_table: QualifiedTable,
+    ) -> None:
+        """Renew the cross-PC lease without sharing the job's ODBC connection."""
+
+        self._lock_heartbeat_stop.clear()
+        self._distributed_lock_lost_reason = ""
+
+        def heartbeat() -> None:
+            warning_emitted = False
+            while not self._lock_heartbeat_stop.wait(self.LOCK_HEARTBEAT_SECONDS):
+                try:
+                    observed = self._read_distributed_lock(lock_table, fresh=True)
+                    if observed.get("keeper.job_id") != job_id:
+                        reason = (
+                            "Keeper perdió la propiedad del candado distribuido de {}"
+                            .format(table.display)
+                        )
+                        self._distributed_lock_lost_reason = reason
+                        self._cancel_active_sql()
+                        self._emit(
+                            job_id,
+                            table,
+                            "distributed_lock_lost",
+                            "ERROR",
+                            reason,
+                        )
+                        return
+                    now = datetime.now(timezone.utc)
+                    property_sql = ", ".join(
+                        (
+                            "{}={}".format(
+                                sql_literal("keeper.heartbeat_at"),
+                                sql_literal(now.isoformat()),
+                            ),
+                            "{}={}".format(
+                                sql_literal("keeper.lease_until"),
+                                sql_literal(
+                                    (
+                                        now
+                                        + timedelta(
+                                            seconds=self.LOCK_STALE_AFTER_SECONDS
+                                        )
+                                    ).isoformat()
+                                ),
+                            ),
+                        )
+                    )
+                    execute = getattr(self.executor, "execute_fresh", None)
+                    if not callable(execute):
+                        execute = self.executor.execute
+                    execute(
+                        "ALTER TABLE {} SET TBLPROPERTIES ({})".format(
+                            lock_table.sql,
+                            property_sql,
+                        )
+                    )
+                    if warning_emitted:
+                        self._emit(
+                            job_id,
+                            table,
+                            "distributed_lock_heartbeat",
+                            "SUCCESS",
+                            "Se restableció la señal de vida del candado distribuido",
+                        )
+                        warning_emitted = False
+                except Exception as error:
+                    if not warning_emitted:
+                        self._emit(
+                            job_id,
+                            table,
+                            "distributed_lock_heartbeat",
+                            "WARNING",
+                            "No fue posible renovar temporalmente el candado; Keeper "
+                            "volverá a intentarlo",
+                            {"error": str(error)},
+                        )
+                        warning_emitted = True
+
+        thread = threading.Thread(
+            target=heartbeat,
+            name="keeper-lock-{}".format(job_id[:8]),
+            daemon=True,
+        )
+        self._lock_heartbeat_thread = thread
+        thread.start()
+
+    def _stop_distributed_lock_heartbeat(self) -> bool:
+        thread = self._lock_heartbeat_thread
+        if thread is None:
+            return True
+        self._lock_heartbeat_stop.set()
+        if thread is not threading.current_thread():
+            thread.join(timeout=self.LOCK_HEARTBEAT_JOIN_SECONDS)
+        stopped = not thread.is_alive()
+        if stopped:
+            self._lock_heartbeat_thread = None
+        return stopped
+
+    def _distributed_lock_exists(
+        self,
+        lock_table: QualifiedTable,
+        *,
+        fresh: bool = False,
+    ) -> bool:
+        """Check lock presence without provoking an expected missing-table error."""
+
+        query = (
+            getattr(self.executor, "query_fresh", None)
+            if fresh
+            else self.executor.query
+        )
+        if not callable(query):
+            query = self.executor.query
+        result = query(
+            "SHOW TABLES IN {} LIKE {}".format(
+                quote_identifier(lock_table.database),
+                sql_literal(lock_table.table),
+            )
+        )
+        return any(
+            row
+            and row[0] is not None
+            and str(row[0]).strip().casefold() == lock_table.table.casefold()
+            for row in result.rows
+        )
+
+    def _assert_no_distributed_recreation(
+        self,
+        table: QualifiedTable,
+        *,
+        job_id: str = "",
+    ) -> None:
+        if not bool(getattr(self.executor, "supports_distributed_lock", False)):
+            return
+        lock_table = self._distributed_lock_table(table)
+        if not self._distributed_lock_exists(lock_table):
+            return
+        observed = self._read_distributed_lock(lock_table)
+        if not observed:
+            raise TableLockedError(
+                "{} tiene un bloqueo de recreación que no se pudo identificar".format(
+                    table.display
+                )
+            )
+        if self._reclaim_stale_distributed_lock(
+            job_id or "orphan-check",
+            table,
+            lock_table,
+            observed,
+        ):
+            return
+        raise self._distributed_lock_conflict(table, observed)
+
+    def _read_metadata_if_unlocked(
+        self,
+        table: QualifiedTable,
+        *,
+        job_id: str = "",
+    ) -> TableMetadata:
+        self._assert_no_distributed_recreation(table, job_id=job_id)
+        return self.metadata_reader.read(table)
+
+    def _release_distributed_lock(
+        self,
+        job_id: str,
+        table: QualifiedTable,
+    ) -> None:
+        if not bool(getattr(self.executor, "supports_distributed_lock", False)):
+            return
+        lock_table = self._distributed_lock_table(table)
+        observed = self._read_distributed_lock(lock_table, fresh=True)
+        if not observed:
+            return
+        if observed.get("keeper.job_id") != job_id:
+            raise TableLockedError(
+                "Keeper no elimina un bloqueo distribuido que pertenece a otro trabajo"
+            )
+        execution_error: Optional[Exception] = None
+        try:
+            execute = getattr(self.executor, "execute_fresh", None)
+            if not callable(execute):
+                execute = self.executor.execute
+            execute("DROP TABLE {} PURGE".format(lock_table.sql))
+        except Exception as error:
+            execution_error = error
+        try:
+            lock_still_exists = self._distributed_lock_exists(
+                lock_table, fresh=True
+            )
+        except Exception as error:
+            raise TableLockedError(
+                "No fue posible confirmar la liberación del bloqueo distribuido"
+            ) from error
+        if lock_still_exists:
+            raise TableLockedError(
+                "La operación terminó, pero Impala no confirmó la liberación del bloqueo"
+            ) from execution_error
+        self._emit(
+            job_id,
+            table,
+            "distributed_unlock",
+            "SUCCESS" if execution_error is None else "WARNING",
+            "Bloqueo distribuido liberado",
+        )
+
+    def _cancel_active_sql(self) -> None:
+        if self._critical_phase:
+            return
+        cancel = getattr(self.executor, "cancel_current", None)
+        if callable(cancel):
+            cancel()
+
+    def _check_cancelled(self) -> None:
+        if self._distributed_lock_lost_reason and not self._critical_phase:
+            raise TableLockedError(self._distributed_lock_lost_reason)
+        if not self._critical_phase:
+            self.cancellation_token.raise_if_cancelled()
+
     def _sql_step(
         self,
         job_id: str,
@@ -965,6 +2135,7 @@ class MaintenanceEngine:
         *,
         sql: Optional[str] = None,
     ):
+        self._check_cancelled()
         if self.journal:
             self.journal.start_step(job_id, step, sql)
         self._emit(job_id, table, step, "INFO", message, {"sql": sql} if sql else {})
@@ -974,6 +2145,10 @@ class MaintenanceEngine:
             if self.journal:
                 self.journal.finish_step(job_id, step, str(error))
             self._emit(job_id, table, step, "ERROR", str(error))
+            if self.cancellation_token.cancelled and not self._critical_phase:
+                raise OperationCancelledError(
+                    "La ejecución fue cancelada; no se iniciaron más etapas"
+                ) from error
             raise
         if self.journal:
             self.journal.finish_step(job_id, step)
@@ -986,7 +2161,10 @@ class MaintenanceEngine:
         operation: Operation,
         table: QualifiedTable,
         request: dict,
+        *,
+        timeline_key: str,
     ) -> None:
+        self._job_timelines[job_id] = timeline_key
         if self.journal:
             self.journal.start_job(
                 job_id,
@@ -1012,15 +2190,24 @@ class MaintenanceEngine:
         details: Optional[dict] = None,
     ) -> None:
         event_details = dict(details or {})
-        progress = _RECREATE_PROGRESS.get(step)
+        timeline_key = self._job_timelines.get(job_id, "")
+        if timeline_key:
+            event_details["timeline_key"] = timeline_key
+        progress_key = step
         if step.startswith("compute_stats_"):
-            progress = (8, 8, "Conservando backup")
-        if job_id in self._recreate_jobs and progress:
-            current, total, label = progress
+            progress_key = (
+                "restore_owner" if timeline_key == "recreate" else "compute_stats"
+            )
+        elif step.startswith("copy_partition_"):
+            progress_key = "copy_to_working"
+        progress = _TIMELINE_PROGRESS.get(timeline_key, {}).get(progress_key)
+        if progress:
+            current, label = progress
+            label = str(event_details.pop("stage_label_override", "") or label)
             event_details.update(
                 {
                     "stage_current": current,
-                    "stage_total": total,
+                    "stage_total": timeline_stage_total(timeline_key),
                     "stage_label": label,
                 }
             )

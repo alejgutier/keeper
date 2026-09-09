@@ -1,3 +1,5 @@
+from .cancellation import CancellationToken
+from .errors import OperationCancelledError, TableLockedError
 from .executor import DbApiExecutor, QueryExecutor, QueryResult
 from .journal import JobJournal
 from .local_catalog import CatalogEntry, LocalCatalogStore
@@ -10,10 +12,12 @@ from .models import (
     PartitionSpec,
     QualifiedTable,
     QualityLevel,
+    RecreateMode,
     RecreateState,
     StatsMode,
     TableMetadata,
 )
+from .progress import timeline_stage_total, timeline_stages, timeline_title
 from .service import (
     MaintenanceEngine,
     OwnerChangeRequest,
@@ -24,6 +28,7 @@ from .service import (
 
 __all__ = [
     "CatalogEntry",
+    "CancellationToken",
     "Column",
     "DbApiExecutor",
     "EngineEvent",
@@ -34,10 +39,12 @@ __all__ = [
     "OwnerChangeRequest",
     "OwnerKind",
     "Operation",
+    "OperationCancelledError",
     "PartitionSpec",
     "PurgeRequest",
     "QualifiedTable",
     "QualityLevel",
+    "RecreateMode",
     "QueryExecutor",
     "QueryResult",
     "RecreateRequest",
@@ -45,4 +52,8 @@ __all__ = [
     "StatsMode",
     "StatsRequest",
     "TableMetadata",
+    "TableLockedError",
+    "timeline_stage_total",
+    "timeline_stages",
+    "timeline_title",
 ]
