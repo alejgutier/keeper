@@ -18,6 +18,7 @@ class ImpalaMetadataReader:
         create_sql = self._parse_create_sql(
             self.executor.query(f"SHOW CREATE TABLE {table.sql}"), table
         )
+        columns = self._reconcile_partition_columns(columns, create_sql, table)
         formatted = self._parse_formatted(
             self.executor.query(f"DESCRIBE FORMATTED {table.sql}")
         )
@@ -44,7 +45,8 @@ class ImpalaMetadataReader:
                 continue
             raw_name = "" if row[0] is None else str(row[0]).strip()
             lower_name = raw_name.lower()
-            if lower_name.startswith("# partition information"):
+            marker = lower_name.lstrip("# ").strip()
+            if marker.startswith("partition information"):
                 partition_section = True
                 continue
             if not raw_name or raw_name.startswith("#"):
@@ -69,6 +71,110 @@ class ImpalaMetadataReader:
         if not columns:
             raise MetadataError(f"DESCRIBE returned no usable columns for {table.display}")
         return tuple(columns)
+
+    @classmethod
+    def _reconcile_partition_columns(
+        cls,
+        columns: tuple[Column, ...],
+        create_sql: str,
+        table: QualifiedTable,
+    ) -> tuple[Column, ...]:
+        """Use SHOW CREATE TABLE as the authoritative partition contract.
+
+        Some ODBC/Impala combinations alter or omit the visual partition marker
+        returned by DESCRIBE.  SHOW CREATE TABLE still carries the ordered
+        PARTITIONED BY clause, so it can safely repair those flags before any
+        INSERT statement is generated.
+        """
+        partition_names = cls._partition_names_from_create_sql(create_sql)
+        if not partition_names:
+            return columns
+
+        by_name = {}
+        for column in columns:
+            by_name.setdefault(column.name.casefold(), column)
+        missing = [name for name in partition_names if name.casefold() not in by_name]
+        if missing:
+            raise MetadataError(
+                "SHOW CREATE TABLE y DESCRIBE no coinciden para {}: faltan las "
+                "particiones {}".format(table.display, ", ".join(missing))
+            )
+
+        partition_keys = {name.casefold() for name in partition_names}
+        data_columns = [
+            Column(column.name, column.data_type, column.comment, False)
+            for name, column in by_name.items()
+            if name not in partition_keys
+        ]
+        partition_columns = [
+            Column(
+                by_name[name.casefold()].name,
+                by_name[name.casefold()].data_type,
+                by_name[name.casefold()].comment,
+                True,
+            )
+            for name in partition_names
+        ]
+        return tuple(data_columns + partition_columns)
+
+    @classmethod
+    def _partition_names_from_create_sql(cls, create_sql: str) -> tuple[str, ...]:
+        match = re.search(r"\bPARTITIONED\s+BY\s*\(", create_sql, re.IGNORECASE)
+        if not match:
+            return ()
+        body = cls._balanced_parenthesis_body(create_sql, match.end() - 1)
+        names: list[str] = []
+        for definition in cls._split_top_level(body):
+            identifier = re.match(
+                r"\s*(?:`([^`]+)`|([A-Za-z_][A-Za-z0-9_]*))",
+                definition,
+            )
+            if identifier:
+                names.append(identifier.group(1) or identifier.group(2))
+        return tuple(names)
+
+    @staticmethod
+    def _balanced_parenthesis_body(sql: str, opening_index: int) -> str:
+        depth = 0
+        quote = ""
+        for index in range(opening_index, len(sql)):
+            character = sql[index]
+            if quote:
+                if character == quote:
+                    quote = ""
+                continue
+            if character in {"'", '"'}:
+                quote = character
+            elif character == "(":
+                depth += 1
+            elif character == ")":
+                depth -= 1
+                if depth == 0:
+                    return sql[opening_index + 1 : index]
+        return ""
+
+    @staticmethod
+    def _split_top_level(value: str) -> tuple[str, ...]:
+        parts: list[str] = []
+        start = 0
+        depth = 0
+        quote = ""
+        for index, character in enumerate(value):
+            if quote:
+                if character == quote:
+                    quote = ""
+                continue
+            if character in {"'", '"'}:
+                quote = character
+            elif character == "(":
+                depth += 1
+            elif character == ")":
+                depth = max(0, depth - 1)
+            elif character == "," and depth == 0:
+                parts.append(value[start:index])
+                start = index + 1
+        parts.append(value[start:])
+        return tuple(part for part in parts if part.strip())
 
     @staticmethod
     def _parse_create_sql(result: QueryResult, table: QualifiedTable) -> str:
@@ -136,4 +242,3 @@ class ImpalaMetadataReader:
                 continue
             missing.append(values)
         return tuple(missing)
-

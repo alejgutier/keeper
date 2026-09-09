@@ -445,7 +445,7 @@ class MaintenanceEngine:
             job_id,
             request.table,
             "copy_to_working",
-            "Copiando datos y recreando las particiones originales",
+            self._copy_step_message(metadata),
             self.insert_copy_sql(assets.original, assets.working, metadata),
         )
         report = self._call_step(
@@ -840,14 +840,30 @@ class MaintenanceEngine:
         target: QualifiedTable,
         metadata: TableMetadata,
     ) -> str:
-        partition_columns = ", ".join(column.sql for column in metadata.partition_columns)
-        select_columns = ", ".join(column.sql for column in metadata.columns)
+        # Impala resolves dynamic partition values from the final SELECT columns.
+        # Build both groups independently so even unusual DESCRIBE ordering cannot
+        # move a partition key into the data-column section.
+        data_columns = ", ".join(column.sql for column in metadata.data_columns)
+        partition_columns = ", ".join(
+            column.sql for column in metadata.partition_columns
+        )
         if metadata.is_partitioned:
+            select_columns = ", ".join(
+                column.sql
+                for column in metadata.data_columns + metadata.partition_columns
+            )
             return (
                 f"INSERT INTO TABLE {target.sql} PARTITION ({partition_columns}) "
                 f"SELECT {select_columns} FROM {source.sql}"
             )
-        return f"INSERT INTO TABLE {target.sql} SELECT {select_columns} FROM {source.sql}"
+        return f"INSERT INTO TABLE {target.sql} SELECT {data_columns} FROM {source.sql}"
+
+    @staticmethod
+    def _copy_step_message(metadata: TableMetadata) -> str:
+        if not metadata.is_partitioned:
+            return "Copiando datos a la tabla candidata"
+        keys = ", ".join(column.name for column in metadata.partition_columns)
+        return "Copiando datos con particionado dinámico ({})".format(keys)
 
     @staticmethod
     def change_owner_sql(

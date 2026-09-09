@@ -87,14 +87,14 @@ QPushButton[nav="true"][active="true"] {
     font-weight: 800;
     letter-spacing: 1px;
 }
-#PageTitle { font-size: 27px; font-weight: 800; color: #0B1824; }
-#PageSubtitle { color: #637381; }
+#PageTitle { font-size: 22px; font-weight: 800; color: #0B1824; }
+#PageSubtitle { color: #637381; font-size: 10px; }
 
 /* The operational radar is Keeper's visual signature */
 #CommandDeck {
     background: #0B1927;
     border: 1px solid #173044;
-    border-radius: 14px;
+    border-radius: 11px;
 }
 #DeckEyebrow {
     color: #71859A;
@@ -104,12 +104,12 @@ QPushButton[nav="true"][active="true"] {
 }
 #RadarValue {
     color: #FF796F;
-    font-size: 40px;
+    font-size: 25px;
     font-weight: 900;
 }
 #RadarCopy {
     color: #DDE7EC;
-    font-size: 13px;
+    font-size: 10px;
     font-weight: 650;
 }
 #SignalCell {
@@ -117,15 +117,15 @@ QPushButton[nav="true"][active="true"] {
     border: 1px solid #1D384C;
     border-radius: 9px;
 }
-#SignalValue { color: #F6FBFD; font-size: 21px; font-weight: 850; }
-#SignalLabel { color: #768A9D; font-size: 9px; font-weight: 800; }
+#SignalValue { color: #F6FBFD; font-size: 16px; font-weight: 850; }
+#SignalLabel { color: #768A9D; font-size: 8px; font-weight: 800; }
 #PolicyCell {
     background: #101F30;
     border: 1px dashed #355064;
     border-radius: 9px;
 }
-#PolicyValue { color: #FFCC6E; font-size: 18px; font-weight: 850; }
-#PolicyCopy { color: #8193A5; font-size: 10px; }
+#PolicyValue { color: #FFCC6E; font-size: 14px; font-weight: 850; }
+#PolicyCopy { color: #8193A5; font-size: 8px; }
 
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QTimeEdit, QDateEdit,
 QDateTimeEdit, QTextEdit, QPlainTextEdit {

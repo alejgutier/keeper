@@ -175,6 +175,9 @@ class MainWindow(QMainWindow):
         self._active_owner = self.runtime.pc_username
         self._sync_owner = self._active_owner
         self._sync_is_manual = False
+        self._terminal_expanded = False
+        self._terminal_splitter_sizes: List[int] = []
+        self._terminal_previous_window_state = Qt.WindowState.WindowNoState
 
         self.setWindowTitle("Keeper · Gobierno de tablas Impala")
         self.resize(1440, 900)
@@ -196,7 +199,8 @@ class MainWindow(QMainWindow):
         root_layout = QHBoxLayout(root)
         root_layout.setContentsMargins(0, 0, 0, 0)
         root_layout.setSpacing(0)
-        root_layout.addWidget(self._build_sidebar())
+        self.sidebar = self._build_sidebar()
+        root_layout.addWidget(self.sidebar)
 
         self.pages = QStackedWidget()
         self.pages.setObjectName("Page")
@@ -208,11 +212,22 @@ class MainWindow(QMainWindow):
         self.main_splitter = QSplitter(Qt.Orientation.Vertical)
         self.main_splitter.setChildrenCollapsible(False)
         self.main_splitter.addWidget(self.pages)
-        self.main_splitter.addWidget(self._build_terminal())
-        self.main_splitter.setStretchFactor(0, 4)
-        self.main_splitter.setStretchFactor(1, 1)
-        self.main_splitter.setSizes([650, 235])
+        self.terminal_frame = self._build_terminal()
+        self.terminal_frame.setMinimumHeight(190)
+        self.main_splitter.addWidget(self.terminal_frame)
+        self.main_splitter.setStretchFactor(0, 5)
+        self.main_splitter.setStretchFactor(1, 3)
+        self.main_splitter.setSizes([560, 315])
         root_layout.addWidget(self.main_splitter, 1)
+
+        terminal_toggle = QAction("Alternar terminal en pantalla completa", self)
+        terminal_toggle.setShortcut("F11")
+        terminal_toggle.triggered.connect(self._toggle_terminal_fullscreen)
+        self.addAction(terminal_toggle)
+        terminal_restore = QAction("Restaurar espacio de trabajo", self)
+        terminal_restore.setShortcut("Esc")
+        terminal_restore.triggered.connect(self._restore_terminal_workspace)
+        self.addAction(terminal_restore)
         self.statusBar().showMessage("Keeper listo")
 
     def _build_sidebar(self) -> QWidget:
@@ -312,18 +327,16 @@ class MainWindow(QMainWindow):
         page = QWidget()
         page.setObjectName("Page")
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(28, 22, 28, 18)
-        layout.setSpacing(16)
+        layout.setContentsMargins(20, 11, 20, 12)
+        layout.setSpacing(9)
 
         header = QHBoxLayout()
         titles = QVBoxLayout()
-        eyebrow = QLabel("KEEPER  /  IMPALA CONTROL ROOM")
-        eyebrow.setObjectName("TopEyebrow")
+        titles.setSpacing(0)
         title = QLabel("Custodia operativa")
         title.setObjectName("PageTitle")
         self.subtitle = QLabel("Snapshot local con continuidad entre cargas de Impala")
         self.subtitle.setObjectName("PageSubtitle")
-        titles.addWidget(eyebrow)
         titles.addWidget(title)
         titles.addWidget(self.subtitle)
         header.addLayout(titles)
@@ -457,18 +470,20 @@ class MainWindow(QMainWindow):
     def _build_command_deck(self) -> QWidget:
         deck = QFrame()
         deck.setObjectName("CommandDeck")
+        deck.setFixedHeight(76)
         layout = QHBoxLayout(deck)
-        layout.setContentsMargins(18, 15, 18, 15)
-        layout.setSpacing(10)
+        layout.setContentsMargins(10, 7, 10, 7)
+        layout.setSpacing(7)
 
         radar = QVBoxLayout()
-        radar_label = QLabel("RADAR OPERATIVO")
+        radar.setSpacing(1)
+        radar_label = QLabel("RADAR")
         radar_label.setObjectName("DeckEyebrow")
         radar.addWidget(radar_label)
         radar_row = QHBoxLayout()
         recreate_value = QLabel("0")
         recreate_value.setObjectName("RadarValue")
-        radar_copy = QLabel("tablas cruzaron\nel umbral de acción")
+        radar_copy = QLabel("sobre el umbral\nde acción")
         radar_copy.setObjectName("RadarCopy")
         radar_row.addWidget(recreate_value)
         radar_row.addWidget(radar_copy)
@@ -495,7 +510,8 @@ class MainWindow(QMainWindow):
         policy = QFrame()
         policy.setObjectName("PolicyCell")
         policy_layout = QVBoxLayout(policy)
-        policy_layout.setContentsMargins(15, 10, 15, 10)
+        policy_layout.setContentsMargins(10, 5, 10, 5)
+        policy_layout.setSpacing(1)
         policy_header = QHBoxLayout()
         policy_header.setSpacing(4)
         policy_title = QLabel("VENTANA DE RIESGO")
@@ -509,7 +525,7 @@ class MainWindow(QMainWindow):
         policy_header.addWidget(self.risk_policy_button)
         self.policy_value = QLabel()
         self.policy_value.setObjectName("PolicyValue")
-        policy_copy = QLabel("acción prioritaria\nantes del siguiente corte")
+        policy_copy = QLabel("prioridad antes del corte")
         policy_copy.setObjectName("PolicyCopy")
         policy_layout.addLayout(policy_header)
         policy_layout.addWidget(self.policy_value)
@@ -525,13 +541,12 @@ class MainWindow(QMainWindow):
             "#SignalCell { border-top: 2px solid %s; }" % accent
         )
         layout = QVBoxLayout(cell)
-        layout.setContentsMargins(14, 9, 14, 9)
+        layout.setContentsMargins(10, 5, 10, 5)
+        layout.setSpacing(1)
         value_label = QLabel(value)
         value_label.setObjectName("SignalValue")
         label_widget = QLabel(label)
         label_widget.setObjectName("SignalLabel")
-        label_widget.setWordWrap(True)
-        label_widget.setMinimumHeight(22)
         layout.addWidget(value_label)
         layout.addWidget(label_widget)
         return cell, value_label
@@ -999,6 +1014,16 @@ class MainWindow(QMainWindow):
         self.terminal_live_label = QLabel("PINNED · IDLE")
         self.terminal_live_label.setObjectName("TerminalLive")
         header_layout.addWidget(self.terminal_live_label)
+        self.terminal_fullscreen_button = QPushButton("⛶  Expandir")
+        self.terminal_fullscreen_button.setFixedHeight(27)
+        self.terminal_fullscreen_button.setFixedWidth(88)
+        self.terminal_fullscreen_button.setToolTip(
+            "Expandir la terminal sobre toda la pantalla (F11). Esc para volver."
+        )
+        self.terminal_fullscreen_button.clicked.connect(
+            self._toggle_terminal_fullscreen
+        )
+        header_layout.addWidget(self.terminal_fullscreen_button)
         copy = QPushButton("Copiar línea")
         copy.setFixedHeight(27)
         copy.clicked.connect(self._copy_terminal_selection)
@@ -1040,6 +1065,45 @@ class MainWindow(QMainWindow):
         self.terminal.setAcceptRichText(True)
         layout.addWidget(self.terminal, 1)
         return frame
+
+    def _toggle_terminal_fullscreen(self) -> None:
+        if self._terminal_expanded:
+            self._restore_terminal_workspace()
+            return
+        self._terminal_expanded = True
+        self._terminal_splitter_sizes = self.main_splitter.sizes()
+        self._terminal_previous_window_state = self.windowState()
+        self.sidebar.hide()
+        self.pages.hide()
+        self.statusBar().hide()
+        self.terminal_fullscreen_button.setText("↙  Volver")
+        self.terminal_fullscreen_button.setToolTip(
+            "Volver a tablas, navegación y terminal (F11 o Esc)."
+        )
+        self.showFullScreen()
+        self.main_splitter.setSizes([0, max(1, self.height())])
+        self.terminal.setFocus()
+
+    def _restore_terminal_workspace(self) -> None:
+        if not self._terminal_expanded:
+            return
+        self._terminal_expanded = False
+        previous_state = self._terminal_previous_window_state
+        self.sidebar.show()
+        self.pages.show()
+        self.statusBar().show()
+        self.terminal_fullscreen_button.setText("⛶  Expandir")
+        self.terminal_fullscreen_button.setToolTip(
+            "Expandir la terminal sobre toda la pantalla (F11). Esc para volver."
+        )
+        if previous_state & Qt.WindowState.WindowFullScreen:
+            self.showFullScreen()
+        elif previous_state & Qt.WindowState.WindowMaximized:
+            self.showMaximized()
+        else:
+            self.showNormal()
+        sizes = self._terminal_splitter_sizes or [560, 315]
+        QTimer.singleShot(0, lambda: self.main_splitter.setSizes(sizes))
 
     def _build_tray(self) -> None:
         self.tray = QSystemTrayIcon(self._app_icon(), self)
@@ -2966,7 +3030,10 @@ class MainWindow(QMainWindow):
             self._restore_window()
 
     def _restore_window(self) -> None:
-        self.showNormal()
+        if self._terminal_expanded:
+            self.showFullScreen()
+        else:
+            self.showNormal()
         self.raise_()
         self.activateWindow()
 

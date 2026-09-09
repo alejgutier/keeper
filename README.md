@@ -82,13 +82,16 @@ compiladores durante el proceso.
 - compute stats completo e incremental para particiones pendientes;
 - cambio de propietario;
 - depuracion mediante `DROP TABLE ... PURGE` con confirmacion reforzada;
-- recreacion de tablas particionadas y no particionadas;
+- recreacion de tablas particionadas y no particionadas, con `PARTITION (...)` dinamico y
+  las claves de particion al final del `SELECT` en el orden declarado por Impala;
 - controles de calidad antes y despues del intercambio de nombres;
 - backup, rollback y recuperacion de recreaciones interrumpidas;
 - cola de trabajos con concurrencia configurable, pausa y cancelacion de pendientes y
   reintento exclusivo de fallidos, sin bloquear la navegacion;
 - recreacion guiada con ocho etapas visibles, progreso por tabla y progreso general;
 - terminal alineada y filtrable por nivel, busqueda, SQL/detalles opcionales, copia y descarga;
+- modo de terminal a pantalla completa mediante el boton **Expandir** o `F11`, restaurable con
+  el mismo boton, `F11` o `Esc`;
 - historial filtrable por usuario, equipo, operacion, resultado, tabla y fechas, con exportacion
   de auditoria en CSV o JSON;
 - recordatorios por umbral automático, día semanal, fecha específica o semana del mes, con
