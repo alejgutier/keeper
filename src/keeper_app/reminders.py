@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import calendar
+import hashlib
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Iterable, List, Optional
@@ -22,12 +23,20 @@ class TableRisk:
 class ReminderNotification:
     rule: ReminderRule
     risks: tuple[TableRisk, ...]
+    slot: str
+    minimum_age_days: int
 
 
-def classify_entry(entry: CatalogEntry) -> TableRisk:
-    if entry.age_days >= 16:
+def classify_entry(
+    entry: CatalogEntry,
+    risk_window_start: int = 14,
+    risk_window_end: int = 15,
+) -> TableRisk:
+    if risk_window_end < risk_window_start:
+        raise ValueError("risk_window_end cannot be lower than risk_window_start")
+    if entry.age_days > risk_window_end:
         return TableRisk(entry, "critical", "Crítica", 3)
-    if entry.age_days >= 14:
+    if entry.age_days >= risk_window_start:
         return TableRisk(entry, "recreate", "Recrear ahora", 2)
     if entry.age_days >= 10:
         return TableRisk(entry, "soon", "Recrear pronto", 1)
@@ -52,22 +61,29 @@ def is_active_week(day: date, week_of_month: str) -> bool:
 
 
 class ReminderEvaluator:
-    def __init__(self, settings: ReminderSettings) -> None:
+    def __init__(
+        self,
+        settings: ReminderSettings,
+        risk_window_start: int = 14,
+        risk_window_end: int = 15,
+    ) -> None:
         self.settings = settings
+        self.risk_window_start = risk_window_start
+        self.risk_window_end = risk_window_end
 
     def candidates(
         self,
         entries: Iterable[CatalogEntry],
         minimum_age_days: Optional[int] = None,
     ) -> List[TableRisk]:
-        threshold = (
-            self.settings.minimum_age_days
-            if minimum_age_days is None
-            else minimum_age_days
-        )
+        threshold = self._minimum_threshold() if minimum_age_days is None else minimum_age_days
         return sorted(
             (
-                classify_entry(entry)
+                classify_entry(
+                    entry,
+                    self.risk_window_start,
+                    self.risk_window_end,
+                )
                 for entry in entries
                 if entry.age_days >= threshold
             ),
@@ -101,21 +117,80 @@ class ReminderEvaluator:
         rows = list(entries)
         notifications: List[ReminderNotification] = []
         for rule in self.settings.rules:
-            if not is_active_week(now.date(), rule.week_of_month):
+            if not self._rule_is_due(rule, now):
                 continue
-            if now.weekday() != rule.weekday:
-                continue
-            scheduled = (rule.notification_hour, rule.notification_minute)
-            if (now.hour, now.minute) < scheduled:
-                continue
-            slot = "{}@{:02d}:{:02d}".format(
-                now.date().isoformat(),
-                rule.notification_hour,
-                rule.notification_minute,
-            )
-            if rule.last_notified_slot == slot:
-                continue
-            risks = tuple(self.candidates(rows, rule.minimum_age_days))
+            threshold = self._threshold_for_rule(rule)
+            risks = tuple(self.candidates(rows, threshold))
             if risks:
-                notifications.append(ReminderNotification(rule, risks))
+                slot = self._slot(rule, now, risks, threshold)
+                if rule.last_notified_slot == slot:
+                    continue
+                notifications.append(
+                    ReminderNotification(rule, risks, slot, threshold)
+                )
         return notifications
+
+    def _minimum_threshold(self) -> int:
+        if not self.settings.rules:
+            return self.risk_window_start
+        return min(self._threshold_for_rule(rule) for rule in self.settings.rules)
+
+    def _threshold_for_rule(self, rule: ReminderRule) -> int:
+        if rule.trigger_type == "threshold" or rule.follow_risk_window:
+            return self.risk_window_start
+        return rule.minimum_age_days
+
+    @staticmethod
+    def _scheduled_time_reached(rule: ReminderRule, now: datetime) -> bool:
+        return (now.hour, now.minute) >= (
+            rule.notification_hour,
+            rule.notification_minute,
+        )
+
+    def _rule_is_due(self, rule: ReminderRule, now: datetime) -> bool:
+        if rule.trigger_type == "threshold":
+            # Evaluated immediately after each catalog observation and on the
+            # background timer; the slot prevents repeated notifications.
+            return True
+        if rule.trigger_type == "date":
+            return (
+                rule.notification_date == now.date().isoformat()
+                and self._scheduled_time_reached(rule, now)
+            )
+        if rule.trigger_type == "weekly":
+            return (
+                now.weekday() == rule.weekday
+                and self._scheduled_time_reached(rule, now)
+            )
+        if rule.trigger_type == "monthly_week":
+            return (
+                is_active_week(now.date(), rule.week_of_month)
+                and now.weekday() == rule.weekday
+                and self._scheduled_time_reached(rule, now)
+            )
+        return False
+
+    @staticmethod
+    def _slot(
+        rule: ReminderRule,
+        now: datetime,
+        risks: tuple[TableRisk, ...],
+        threshold: int,
+    ) -> str:
+        if rule.trigger_type == "threshold":
+            signature = "|".join(
+                "{}:{}".format(
+                    risk.entry.owner,
+                    risk.entry.table_name,
+                )
+                for risk in risks
+            )
+            digest = hashlib.sha256(signature.encode("utf-8")).hexdigest()[:12]
+            return "threshold:{}:{}:{}".format(
+                now.date().isoformat(), threshold, digest
+            )
+        return "{}@{:02d}:{:02d}".format(
+            now.date().isoformat(),
+            rule.notification_hour,
+            rule.notification_minute,
+        )

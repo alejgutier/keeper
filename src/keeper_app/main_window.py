@@ -45,10 +45,11 @@ from .dialogs import (
     OwnerDialog,
     PurgeDialog,
     RecreateDialog,
+    RiskWindowDialog,
     SettingsDialog,
     StatsDialog,
-    DAY_LABELS,
-    WEEK_LABELS,
+    reminder_rule_display,
+    reminder_rule_status,
 )
 from .error_messages import (
     catalog_failure_message,
@@ -74,11 +75,18 @@ class AgeGauge(QWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._age = 0
+        self._risk_start = 14
+        self._risk_end = 15
         self.setMinimumHeight(46)
         self.setMaximumHeight(50)
 
     def set_age(self, age: int) -> None:
         self._age = max(0, age)
+        self.update()
+
+    def set_window(self, start_day: int, end_day: int) -> None:
+        self._risk_start = max(1, start_day)
+        self._risk_end = max(self._risk_start, end_day)
         self.update()
 
     def paintEvent(self, event) -> None:
@@ -89,14 +97,17 @@ class AgeGauge(QWidget):
         width = right - left
         top = 18.0
         height = 7.0
-        maximum = 18.0
+        maximum = float(max(18, self._risk_end + 3))
+        planning_start = min(10, self._risk_start)
         segments = (
-            (0.0, 10.0, "#35C99A"),
-            (10.0, 14.0, "#FFBE55"),
-            (14.0, 16.0, "#FF6B6B"),
-            (16.0, 18.0, "#A78BFA"),
+            (0.0, float(planning_start), "#35C99A"),
+            (float(planning_start), float(self._risk_start), "#FFBE55"),
+            (float(self._risk_start), float(self._risk_end + 1), "#FF6B6B"),
+            (float(self._risk_end + 1), maximum, "#A78BFA"),
         )
         for start, end, color in segments:
+            if end <= start:
+                continue
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(color))
             rect = QRectF(
@@ -112,9 +123,15 @@ class AgeGauge(QWidget):
         painter.drawEllipse(QRectF(position - 5.5, top - 2.0, 11.0, 11.0))
         painter.setPen(QColor("#7D8999"))
         painter.drawText(QRectF(left, 31, 25, 16), "0")
-        painter.drawText(QRectF(left + width * 10 / maximum - 8, 31, 28, 16), "10")
-        painter.drawText(QRectF(left + width * 14 / maximum - 8, 31, 28, 16), "14")
-        painter.drawText(QRectF(right - 24, 31, 30, 16), "16+")
+        if self._risk_start > 10:
+            painter.drawText(QRectF(left + width * 10 / maximum - 8, 31, 28, 16), "10")
+        painter.drawText(
+            QRectF(left + width * self._risk_start / maximum - 8, 31, 28, 16),
+            str(self._risk_start),
+        )
+        painter.drawText(
+            QRectF(right - 29, 31, 34, 16), "{}+".format(self._risk_end + 1)
+        )
 
 
 class MainWindow(QMainWindow):
@@ -157,6 +174,7 @@ class MainWindow(QMainWindow):
         self._active_reminder_owner = ""
         self._active_owner = self.runtime.pc_username
         self._sync_owner = self._active_owner
+        self._sync_is_manual = False
 
         self.setWindowTitle("Keeper · Gobierno de tablas Impala")
         self.resize(1440, 900)
@@ -166,6 +184,7 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._build_tray()
         self._load_terminal_history()
+        self._populate_dsns()
         self._populate_owners(self.runtime.pc_username)
         self.refresh_views()
         self._start_scheduler()
@@ -231,14 +250,23 @@ class MainWindow(QMainWindow):
 
         status = QFrame()
         status.setObjectName("SideStatus")
+        status.setMinimumHeight(128)
         status_layout = QVBoxLayout(status)
         status_layout.setContentsMargins(13, 12, 13, 12)
-        sync_label = QLabel("SYNC FABRIC")
+        sync_label = QLabel("CONEXIÓN IMPALA")
         sync_label.setObjectName("SideSection")
         status_layout.addWidget(sync_label)
         self.mode_label = QLabel()
         self.mode_label.setObjectName("ModeLabel")
+        self.mode_label.setWordWrap(True)
         status_layout.addWidget(self.mode_label)
+        self.sidebar_dsn_label = QLabel()
+        self.sidebar_dsn_label.setObjectName("SideDsn")
+        self.sidebar_dsn_label.setWordWrap(True)
+        self.sidebar_dsn_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        status_layout.addWidget(self.sidebar_dsn_label)
         self.last_refresh_label = QLabel("Sin actualización")
         self.last_refresh_label.setStyleSheet("color:#8F9DB2; font-size:11px;")
         self.last_refresh_label.setWordWrap(True)
@@ -300,9 +328,11 @@ class MainWindow(QMainWindow):
         titles.addWidget(self.subtitle)
         header.addLayout(titles)
         header.addStretch(1)
+        owner_field = QVBoxLayout()
+        owner_field.setSpacing(3)
         owner_label = QLabel("USUARIO")
         owner_label.setObjectName("ControlLabel")
-        header.addWidget(owner_label)
+        owner_field.addWidget(owner_label)
         self.owner_combo = QComboBox()
         self.owner_combo.setEditable(False)
         self.owner_combo.setMinimumWidth(190)
@@ -311,10 +341,27 @@ class MainWindow(QMainWindow):
             "consultar y conservar un snapshot independiente para otro usuario."
         )
         self.owner_combo.activated.connect(self._owner_selected)
-        header.addWidget(self.owner_combo)
+        owner_field.addWidget(self.owner_combo)
+        header.addLayout(owner_field)
+        dsn_field = QVBoxLayout()
+        dsn_field.setSpacing(3)
+        dsn_label = QLabel("DSN ODBC")
+        dsn_label.setObjectName("ControlLabel")
+        dsn_field.addWidget(dsn_label)
+        self.dsn_combo = QComboBox()
+        self.dsn_combo.setMinimumWidth(190)
+        self.dsn_combo.setToolTip(
+            "DSN de Impala activo. El cambio se guarda y la conexión se valida "
+            "durante la siguiente sincronización."
+        )
+        self.dsn_combo.activated.connect(self._dsn_selected)
+        dsn_field.addWidget(self.dsn_combo)
+        header.addLayout(dsn_field)
         self.refresh_button = QPushButton("↻  Sincronizar Impala")
         self.refresh_button.setProperty("primary", True)
-        self.refresh_button.clicked.connect(lambda checked=False: self.refresh_catalog())
+        self.refresh_button.clicked.connect(
+            lambda checked=False: self.refresh_catalog(manual=True)
+        )
         header.addWidget(self.refresh_button)
         layout.addLayout(header)
 
@@ -335,6 +382,7 @@ class MainWindow(QMainWindow):
         layout.addLayout(controls)
 
         self.table = QTableWidget(0, len(self.TABLE_COLUMNS))
+        self.table.setObjectName("CatalogTable")
         self.table.setHorizontalHeaderLabels(self.TABLE_COLUMNS)
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -344,7 +392,8 @@ class MainWindow(QMainWindow):
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(43)
         header_view = self.table.horizontalHeader()
-        header_view.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header_view.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        header_view.resizeSection(0, 46)
         header_view.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         for column in range(2, len(self.TABLE_COLUMNS)):
             header_view.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
@@ -360,19 +409,19 @@ class MainWindow(QMainWindow):
         actions.addStretch(1)
         self.stats_button = QPushButton("▥  Compute stats")
         self.stats_button.clicked.connect(self._open_stats)
-        self.owner_button = QPushButton("♙  Cambiar dueño")
-        self.owner_button.clicked.connect(self._open_owner)
-        self.purge_button = QPushButton("♲  Depurar")
-        self.purge_button.setProperty("danger", True)
-        self.purge_button.clicked.connect(self._open_purge)
         self.recreate_button = QPushButton("↻  Recrear")
         self.recreate_button.setProperty("primary", True)
         self.recreate_button.clicked.connect(self._open_recreate)
+        self.purge_button = QPushButton("♲  Depurar")
+        self.purge_button.setProperty("danger", True)
+        self.purge_button.clicked.connect(self._open_purge)
+        self.owner_button = QPushButton("♙  Cambiar dueño")
+        self.owner_button.clicked.connect(self._open_owner)
         self.action_buttons = [
             self.stats_button,
-            self.owner_button,
-            self.purge_button,
             self.recreate_button,
+            self.purge_button,
+            self.owner_button,
         ]
         for button in self.action_buttons:
             button.setEnabled(False)
@@ -409,8 +458,8 @@ class MainWindow(QMainWindow):
         deck = QFrame()
         deck.setObjectName("CommandDeck")
         layout = QHBoxLayout(deck)
-        layout.setContentsMargins(22, 17, 22, 17)
-        layout.setSpacing(20)
+        layout.setContentsMargins(18, 15, 18, 15)
+        layout.setSpacing(10)
 
         radar = QVBoxLayout()
         radar_label = QLabel("RADAR OPERATIVO")
@@ -430,25 +479,40 @@ class MainWindow(QMainWindow):
         total = self._signal_cell("0", "EN CUSTODIA", "#31D7F4")
         soon = self._signal_cell("0", "PLANIFICAR", "#FFBE55")
         stats = self._signal_cell("0", "STATS PEND.", "#A78BFA")
+        volume = self._signal_cell("0.00 GB", "VOLUMEN TOTAL", "#49D9A8")
+        selected_volume = self._signal_cell(
+            "0.00 GB", "LOTE SELECCIONADO", "#F58CCB"
+        )
         self.metric_total = total
         self.metric_recreate = (deck, recreate_value)
         self.metric_soon = soon
         self.metric_stats = stats
-        for signal in (total[0], soon[0], stats[0]):
+        self.metric_volume = volume
+        self.metric_selected_volume = selected_volume
+        for signal in (total[0], soon[0], stats[0], volume[0], selected_volume[0]):
             layout.addWidget(signal, 1)
 
         policy = QFrame()
         policy.setObjectName("PolicyCell")
         policy_layout = QVBoxLayout(policy)
         policy_layout.setContentsMargins(15, 10, 15, 10)
+        policy_header = QHBoxLayout()
+        policy_header.setSpacing(4)
         policy_title = QLabel("VENTANA DE RIESGO")
         policy_title.setObjectName("DeckEyebrow")
-        policy_value = QLabel("14—15 DÍAS")
-        policy_value.setObjectName("PolicyValue")
+        self.risk_policy_button = QPushButton("AJUSTAR")
+        self.risk_policy_button.setProperty("subtle", True)
+        self.risk_policy_button.setToolTip("Modificar los días de la ventana de riesgo")
+        self.risk_policy_button.clicked.connect(self._edit_risk_window)
+        policy_header.addWidget(policy_title)
+        policy_header.addStretch(1)
+        policy_header.addWidget(self.risk_policy_button)
+        self.policy_value = QLabel()
+        self.policy_value.setObjectName("PolicyValue")
         policy_copy = QLabel("acción prioritaria\nantes del siguiente corte")
         policy_copy.setObjectName("PolicyCopy")
-        policy_layout.addWidget(policy_title)
-        policy_layout.addWidget(policy_value)
+        policy_layout.addLayout(policy_header)
+        policy_layout.addWidget(self.policy_value)
         policy_layout.addWidget(policy_copy)
         layout.addWidget(policy, 2)
         return deck
@@ -466,6 +530,8 @@ class MainWindow(QMainWindow):
         value_label.setObjectName("SignalValue")
         label_widget = QLabel(label)
         label_widget.setObjectName("SignalLabel")
+        label_widget.setWordWrap(True)
+        label_widget.setMinimumHeight(22)
         layout.addWidget(value_label)
         layout.addWidget(label_widget)
         return cell, value_label
@@ -510,7 +576,7 @@ class MainWindow(QMainWindow):
         self.inspector_layout.setObjectName("InspectorMeta")
         self.inspector_stats = QLabel("Estadísticas  ·  —")
         self.inspector_stats.setObjectName("InspectorMeta")
-        self.inspector_local = QLabel("Overlay local  ·  —")
+        self.inspector_local = QLabel("Ajuste local  ·  —")
         self.inspector_local.setObjectName("InspectorMeta")
         layout.addWidget(self.inspector_layout)
         layout.addWidget(self.inspector_stats)
@@ -523,7 +589,10 @@ class MainWindow(QMainWindow):
         self.inspector_action = QLabel("Marca una tabla para habilitar acciones seguras.")
         self.inspector_action.setObjectName("InspectorAction")
         self.inspector_action.setWordWrap(True)
-        self.inspector_action.setMinimumHeight(46)
+        self.inspector_action.setMinimumHeight(68)
+        self.inspector_action.setAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
+        )
         layout.addWidget(self.inspector_action)
         self.resolve_conflict_button = QPushButton("⚖  Resolver conflicto")
         self.resolve_conflict_button.setProperty("conflict", True)
@@ -822,16 +891,20 @@ class MainWindow(QMainWindow):
         watch_title = QLabel("VIGILANCIA ADAPTATIVA")
         watch_title.setObjectName("ActivityMark")
         watch_copy = QLabel(
-            "Keeper cruza la semana activa, el umbral configurable y la edad del overlay local."
+            "Avisos automáticos al alcanzar la ventana de riesgo y recordatorios "
+            "opcionales por día, fecha o semana. La vigilancia usa todo el catálogo "
+            "del usuario, aunque la tabla visible tenga filtros."
         )
         watch_copy.setObjectName("ActivityCopy")
+        watch_copy.setWordWrap(True)
         watch_layout.addWidget(watch_title)
         watch_layout.addSpacing(12)
         watch_layout.addWidget(watch_copy, 1)
         layout.addWidget(watch)
-        self.reminder_schedule_table = QTableWidget(0, 5)
+        self.reminder_schedule_table = QTableWidget(0, 4)
+        self.reminder_schedule_table.setObjectName("ReminderScheduleTable")
         self.reminder_schedule_table.setHorizontalHeaderLabels(
-            ("Semana", "Día", "Hora", "Tablas desde", "Estado")
+            ("Tipo de aviso", "Programación", "Umbral", "Estado")
         )
         self.reminder_schedule_table.setEditTriggers(
             QAbstractItemView.EditTrigger.NoEditTriggers
@@ -840,11 +913,22 @@ class MainWindow(QMainWindow):
             QAbstractItemView.SelectionMode.NoSelection
         )
         self.reminder_schedule_table.verticalHeader().setVisible(False)
-        self.reminder_schedule_table.setMaximumHeight(155)
+        self.reminder_schedule_table.verticalHeader().setDefaultSectionSize(44)
+        self.reminder_schedule_table.setAlternatingRowColors(True)
+        self.reminder_schedule_table.setShowGrid(False)
+        self.reminder_schedule_table.setWordWrap(True)
+        self.reminder_schedule_table.setMinimumHeight(170)
+        self.reminder_schedule_table.setMaximumHeight(230)
+        self.reminder_schedule_table.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
         schedule_header = self.reminder_schedule_table.horizontalHeader()
-        schedule_header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        schedule_header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        schedule_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        schedule_header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        schedule_header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         layout.addWidget(self.reminder_schedule_table)
-        candidates_label = QLabel("TABLAS QUE CUMPLEN ALGÚN UMBRAL CONFIGURADO")
+        candidates_label = QLabel("TABLAS QUE REQUIEREN ATENCIÓN SEGÚN LAS REGLAS")
         candidates_label.setObjectName("TopEyebrow")
         layout.addWidget(candidates_label)
         self.reminder_table = QTableWidget(0, 5)
@@ -854,8 +938,17 @@ class MainWindow(QMainWindow):
         self.reminder_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.reminder_table.setAlternatingRowColors(True)
         self.reminder_table.verticalHeader().setVisible(False)
+        self.reminder_table.verticalHeader().setDefaultSectionSize(40)
+        self.reminder_table.setShowGrid(False)
+        self.reminder_table.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
         reminder_header = self.reminder_table.horizontalHeader()
         reminder_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for column in range(1, 5):
+            reminder_header.setSectionResizeMode(
+                column, QHeaderView.ResizeMode.ResizeToContents
+            )
         layout.addWidget(self.reminder_table, 1)
         return page
 
@@ -955,7 +1048,9 @@ class MainWindow(QMainWindow):
         open_action.triggered.connect(self._restore_window)
         sync_action = QAction("Actualizar catálogo", self)
         sync_action.triggered.connect(
-            lambda checked=False: self.refresh_catalog(self._active_owner)
+            lambda checked=False: self.refresh_catalog(
+                self._active_owner, manual=True
+            )
         )
         self.tray_open_risks_action = QAction("Abrir tablas en riesgo", self)
         self.tray_open_risks_action.setEnabled(False)
@@ -995,6 +1090,61 @@ class MainWindow(QMainWindow):
         self._refresh_history()
         self._refresh_reminders()
 
+    def _populate_dsns(self) -> None:
+        current = self.runtime.settings.impala.dsn.strip()
+        candidates = list(self.runtime.impala_dsns)
+        if current and current.casefold() not in {
+            candidate.casefold() for candidate in candidates
+        }:
+            candidates.append(current)
+        candidates.sort(key=str.casefold)
+        self.dsn_combo.blockSignals(True)
+        self.dsn_combo.clear()
+        if candidates:
+            for dsn in candidates:
+                self.dsn_combo.addItem(dsn, dsn)
+            index = self.dsn_combo.findData(current)
+            self.dsn_combo.setCurrentIndex(index if index >= 0 else 0)
+        else:
+            self.dsn_combo.addItem("Sin DSN de Impala", "")
+        self.dsn_combo.setEnabled(
+            bool(candidates) and not self._busy and not self._queue_workers
+        )
+        self.dsn_combo.blockSignals(False)
+
+    def _dsn_selected(self, index: int) -> None:
+        selected = str(self.dsn_combo.itemData(index) or "").strip()
+        current = self.runtime.settings.impala.dsn.strip()
+        counts = self.operation_queue.counts()
+        active_jobs = counts.get("pending", 0) + counts.get("running", 0)
+        if self._busy or self._queue_workers or active_jobs:
+            self.statusBar().showMessage(
+                "El DSN no puede cambiar mientras haya trabajos activos o pendientes",
+                7000,
+            )
+            self._populate_dsns()
+            return
+        if not selected or selected.casefold() == current.casefold():
+            self._populate_dsns()
+            return
+        try:
+            changed = self.runtime.select_impala_dsn(selected)
+        except (OSError, TypeError, ValueError) as error:
+            self._append_terminal("ERROR", "ODBC", str(error))
+            QMessageBox.warning(self, "DSN no disponible", str(error))
+            self._populate_dsns()
+            return
+        if not changed:
+            return
+        self._append_terminal(
+            "SUCCESS", "ODBC", "DSN activo cambiado a {}".format(selected)
+        )
+        self._refresh_mode_status()
+        self.statusBar().showMessage(
+            "Validando {} con el usuario {}…".format(selected, self._active_owner)
+        )
+        self.refresh_catalog(self._active_owner, manual=True)
+
     def _populate_owners(self, preferred: str = "") -> None:
         current = (preferred or self._active_owner).strip()
         owners = list(self.runtime.catalog.owners())
@@ -1013,17 +1163,21 @@ class MainWindow(QMainWindow):
         self.owner_combo.blockSignals(False)
 
     def _visible_entries(self) -> List[CatalogEntry]:
-        owner = self._active_owner.strip()
-        if not owner:
-            return []
-        try:
-            entries = self.runtime.catalog.list_for_owner(owner)
-        except InvalidIdentifierError:
-            return []
+        entries = self._owner_entries()
         search = self.search.text().strip().casefold()
         if search:
             entries = [entry for entry in entries if search in entry.table_name.casefold()]
         return entries
+
+    def _owner_entries(self) -> List[CatalogEntry]:
+        """Return the complete active-owner catalog, independent of UI filters."""
+        owner = self._active_owner.strip()
+        if not owner:
+            return []
+        try:
+            return self.runtime.catalog.list_for_owner(owner)
+        except InvalidIdentifierError:
+            return []
 
     def _owner_selected(self, index: int) -> None:
         selected = str(self.owner_combo.itemData(index) or "").strip()
@@ -1056,7 +1210,29 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(
             "Usuario activo: {}".format(selected), 4500
         )
-        self.refresh_catalog(selected)
+        self.refresh_catalog(selected, manual=True)
+
+    def _classify_entry(self, entry: CatalogEntry):
+        return classify_entry(
+            entry,
+            self.runtime.settings.risk_window_start_day,
+            self.runtime.settings.risk_window_end_day,
+        )
+
+    @staticmethod
+    def _is_selection_checked(item: Optional[QTableWidgetItem]) -> bool:
+        return bool(item and item.data(Qt.ItemDataRole.UserRole))
+
+    @staticmethod
+    def _set_selection_checked(item: QTableWidgetItem, checked: bool) -> None:
+        item.setData(Qt.ItemDataRole.UserRole, bool(checked))
+        item.setText("☑" if checked else "☐")
+        font = item.font()
+        font.setPointSize(17)
+        font.setBold(True)
+        item.setFont(font)
+        item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        item.setForeground(QBrush(QColor("#0789A2" if checked else "#657A86")))
 
     def _refresh_table(self) -> None:
         if not hasattr(self, "table"):
@@ -1068,7 +1244,7 @@ class MainWindow(QMainWindow):
         previously_checked = {
             self.table.item(row, 1).text()
             for row in range(self.table.rowCount())
-            if self.table.item(row, 0).checkState() == Qt.CheckState.Checked
+            if self._is_selection_checked(self.table.item(row, 0))
         }
         self._entries_by_name = {entry.table_name: entry for entry in entries}
         self.table.blockSignals(True)
@@ -1079,15 +1255,12 @@ class MainWindow(QMainWindow):
             check.setFlags(
                 Qt.ItemFlag.ItemIsEnabled
                 | Qt.ItemFlag.ItemIsSelectable
-                | Qt.ItemFlag.ItemIsUserCheckable
             )
-            check.setCheckState(
-                Qt.CheckState.Checked
-                if entry.table_name in previously_checked
-                else Qt.CheckState.Unchecked
+            self._set_selection_checked(
+                check, entry.table_name in previously_checked
             )
             self.table.setItem(row, 0, check)
-            risk = classify_entry(entry)
+            risk = self._classify_entry(entry)
             values = (
                 entry.table_name,
                 entry.owner,
@@ -1133,7 +1306,7 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _local_state_label(value: Optional[str]) -> str:
         if value == "pending_confirmation":
-            return "Pendiente de snapshot"
+            return "Pendiente de carga central"
         if value == "conflict":
             return "Conflicto"
         return "Sin cambios"
@@ -1159,34 +1332,46 @@ class MainWindow(QMainWindow):
         self.table.item(row, 7).setForeground(QBrush(QColor(risk_color)))
 
     def _update_metrics(self, entries: Iterable[CatalogEntry]) -> None:
-        rows = list(entries)
-        recreate = sum(1 for entry in rows if entry.age_days >= 14)
-        soon = sum(1 for entry in rows if 10 <= entry.age_days <= 13)
+        try:
+            rows = self.runtime.catalog.list_for_owner(self._active_owner)
+        except InvalidIdentifierError:
+            rows = list(entries)
+        risk_start = self.runtime.settings.risk_window_start_day
+        recreate = sum(1 for entry in rows if entry.age_days >= risk_start)
+        soon = sum(1 for entry in rows if 10 <= entry.age_days < risk_start)
         stats = sum(1 for entry in rows if entry.stats_state != "current")
         self.metric_total[1].setText(str(len(rows)))
         self.metric_recreate[1].setText(str(recreate))
         self.metric_soon[1].setText(str(soon))
         self.metric_stats[1].setText(str(stats))
+        self.metric_volume[1].setText(
+            "{:.2f} GB".format(sum(entry.size_gb for entry in rows))
+        )
+        self.policy_value.setText(
+            "{}—{} DÍAS".format(
+                self.runtime.settings.risk_window_start_day,
+                self.runtime.settings.risk_window_end_day,
+            )
+        )
 
     def _row_clicked(self, row: int, column: int) -> None:
-        if column == 0:
-            return
         item = self.table.item(row, 0)
-        item.setCheckState(
-            Qt.CheckState.Unchecked
-            if item.checkState() == Qt.CheckState.Checked
-            else Qt.CheckState.Checked
+        self.table.blockSignals(True)
+        self._set_selection_checked(
+            item, not self._is_selection_checked(item)
         )
+        self.table.blockSignals(False)
+        self._selection_changed()
 
     def _toggle_all_visible(self) -> None:
         should_check = any(
-            self.table.item(row, 0).checkState() != Qt.CheckState.Checked
+            not self._is_selection_checked(self.table.item(row, 0))
             for row in range(self.table.rowCount())
         )
         self.table.blockSignals(True)
         for row in range(self.table.rowCount()):
-            self.table.item(row, 0).setCheckState(
-                Qt.CheckState.Checked if should_check else Qt.CheckState.Unchecked
+            self._set_selection_checked(
+                self.table.item(row, 0), should_check
             )
         self.table.blockSignals(False)
         self._selection_changed()
@@ -1194,7 +1379,7 @@ class MainWindow(QMainWindow):
     def _selected_entries(self) -> List[CatalogEntry]:
         result = []
         for row in range(self.table.rowCount()):
-            if self.table.item(row, 0).checkState() != Qt.CheckState.Checked:
+            if not self._is_selection_checked(self.table.item(row, 0)):
                 continue
             table_name = self.table.item(row, 1).text()
             entry = self._entries_by_name.get(table_name)
@@ -1203,10 +1388,13 @@ class MainWindow(QMainWindow):
         return result
 
     def _selection_changed(self, item=None) -> None:
-        count = len(self._selected_entries())
+        selected_entries = self._selected_entries()
+        count = len(selected_entries)
         self.selection_label.setText(
             "{}  TABLA{} EN LOTE".format(count, "" if count == 1 else "S")
         )
+        selected_size = sum(entry.size_gb for entry in selected_entries)
+        self.metric_selected_volume[1].setText("{:.2f} GB".format(selected_size))
         for button in self.action_buttons:
             button.setEnabled(
                 count > 0
@@ -1219,11 +1407,14 @@ class MainWindow(QMainWindow):
     def _update_inspector(self, row: int = -1) -> None:
         if not hasattr(self, "inspector_name"):
             return
+        risk_start = self.runtime.settings.risk_window_start_day
+        risk_end = self.runtime.settings.risk_window_end_day
+        self.age_gauge.set_window(risk_start, risk_end)
         if row < 0 or row >= self.table.rowCount():
             checked = [
                 index
                 for index in range(self.table.rowCount())
-                if self.table.item(index, 0).checkState() == Qt.CheckState.Checked
+                if self._is_selection_checked(self.table.item(index, 0))
             ]
             row = checked[0] if checked else -1
         if row < 0:
@@ -1235,7 +1426,7 @@ class MainWindow(QMainWindow):
             self.inspector_size.setText("—")
             self.inspector_layout.setText("Particionado  ·  —")
             self.inspector_stats.setText("Estadísticas  ·  —")
-            self.inspector_local.setText("Overlay local  ·  —")
+            self.inspector_local.setText("Ajuste local  ·  —")
             self.inspector_action.setText(
                 "Marca una tabla para habilitar acciones seguras."
             )
@@ -1247,7 +1438,7 @@ class MainWindow(QMainWindow):
         entry = self._entries_by_name.get(table_name)
         if entry is None:
             return
-        risk = classify_entry(entry)
+        risk = self._classify_entry(entry)
         database, _, short_name = entry.table_name.partition(".")
         self.inspector_database.setText(database.upper() if short_name else "IMPALA")
         self.inspector_name.setText(short_name or entry.table_name)
@@ -1261,7 +1452,7 @@ class MainWindow(QMainWindow):
         self.inspector_risk.setStyleSheet(
             risk_style + "border-radius:8px; padding:5px 9px; font-weight:800;"
         )
-        self.inspector_age.setText("{} d".format(entry.age_days))
+        self.inspector_age.setText("{} días".format(entry.age_days))
         self.inspector_size.setText("{:.2f} GB".format(entry.size_gb))
         self.inspector_layout.setText(
             "Particionado  ·  {}".format("sí" if entry.is_partitioned else "no")
@@ -1272,11 +1463,11 @@ class MainWindow(QMainWindow):
             )
         )
         self.inspector_local.setText(
-            "Overlay local  ·  {}".format(self._local_state_label(entry.local_state))
+            "Ajuste local  ·  {}".format(self._local_state_label(entry.local_state))
         )
-        if entry.age_days >= 16:
+        if entry.age_days > risk_end:
             action = "Recuperar o recrear inmediatamente; está en zona crítica."
-        elif entry.age_days >= 14:
+        elif entry.age_days >= risk_start:
             action = "Priorizar recreación antes del siguiente corte de catálogo."
         elif entry.age_days >= 10:
             action = "Programar la recreación dentro de la ventana operativa."
@@ -1301,8 +1492,8 @@ class MainWindow(QMainWindow):
         dialog.setIcon(QMessageBox.Icon.Warning)
         dialog.setText("La nueva carga de Impala contradice el cambio local.")
         dialog.setInformativeText(
-            "Usar Impala descarta el overlay local. Mantener local conserva el cambio "
-            "visible y espera que una carga central posterior lo confirme."
+            "Usar Impala descarta el ajuste local pendiente. Mantener local conserva "
+            "el cambio visible y espera que una carga central posterior lo confirme."
         )
         use_impala = dialog.addButton(
             "Usar Impala", QMessageBox.ButtonRole.AcceptRole
@@ -1314,13 +1505,46 @@ class MainWindow(QMainWindow):
         dialog.exec()
         if dialog.clickedButton() is use_impala:
             self.runtime.catalog.confirm_local_change(table_name)
-            message = "Overlay descartado; se usa el dato de la carga central"
+            message = "Ajuste local descartado; se usa el dato de la carga central"
         elif dialog.clickedButton() is keep_local:
             self.runtime.catalog.keep_local_change(table_name)
             message = "Cambio local conservado hasta una carga central posterior"
         else:
             return
         self._append_terminal("WARNING", table_name, message)
+        self.refresh_views()
+
+    def _edit_risk_window(self) -> None:
+        dialog = RiskWindowDialog(
+            self.runtime.settings.risk_window_start_day,
+            self.runtime.settings.risk_window_end_day,
+            self,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        start_day, end_day = dialog.values()
+        previous = (
+            self.runtime.settings.risk_window_start_day,
+            self.runtime.settings.risk_window_end_day,
+        )
+        self.runtime.settings.risk_window_start_day = start_day
+        self.runtime.settings.risk_window_end_day = end_day
+        try:
+            self.runtime.update_settings(self.runtime.settings)
+        except (OSError, TypeError, ValueError) as error:
+            (
+                self.runtime.settings.risk_window_start_day,
+                self.runtime.settings.risk_window_end_day,
+            ) = previous
+            QMessageBox.warning(self, "Ventana de riesgo", str(error))
+            return
+        self._append_terminal(
+            "SUCCESS",
+            "Política",
+            "Ventana de riesgo actualizada: {} a {} días; crítica desde {} días".format(
+                start_day, end_day, end_day + 1
+            ),
+        )
         self.refresh_views()
 
     def _open_recreate(self) -> None:
@@ -1676,7 +1900,20 @@ class MainWindow(QMainWindow):
             else ""
         )
         if hasattr(self, "refresh_button"):
-            self.refresh_button.setEnabled(not self._busy and not self._queue_workers)
+            self.refresh_button.setEnabled(
+                not self._busy
+                and not self._queue_workers
+                and self.runtime.settings.impala_ready
+            )
+        if hasattr(self, "dsn_combo"):
+            counts = self.operation_queue.counts()
+            active_jobs = counts.get("pending", 0) + counts.get("running", 0)
+            self.dsn_combo.setEnabled(
+                bool(self.runtime.settings.impala.dsn)
+                and not self._busy
+                and not self._queue_workers
+                and not active_jobs
+            )
         if hasattr(self, "recovery_button"):
             self.recovery_button.setEnabled(
                 not self._busy
@@ -1764,7 +2001,12 @@ class MainWindow(QMainWindow):
             ),
         )
 
-    def refresh_catalog(self, owner: Optional[str] = None) -> None:
+    def refresh_catalog(
+        self,
+        owner: Optional[str] = None,
+        *,
+        manual: bool = False,
+    ) -> None:
         if self._busy:
             return
         if self._queue_workers:
@@ -1776,12 +2018,15 @@ class MainWindow(QMainWindow):
         if not selected_owner:
             return
         self._sync_owner = selected_owner
+        self._sync_is_manual = manual
         self._last_sync_attempt_at = datetime.now()
         self._set_busy(True)
         self._append_terminal(
             "INFO",
             "Catálogo",
-            "Consultando snapshot de {}".format(selected_owner),
+            "Consultando usuario {} mediante DSN {}".format(
+                selected_owner, self.runtime.settings.impala.dsn
+            ),
         )
         worker = FunctionWorker(lambda: self.runtime.refresh_catalog(selected_owner))
         worker.signals.result.connect(self._catalog_refreshed)
@@ -1798,7 +2043,7 @@ class MainWindow(QMainWindow):
                 "INFO",
                 "Catálogo",
                 "La tabla central aún no publicó una carga nueva; "
-                "se conservan el snapshot y el overlay local",
+                "se conservan el snapshot y los ajustes locales pendientes",
             )
         elif status == "rejected_stale":
             self._append_terminal(
@@ -1837,7 +2082,11 @@ class MainWindow(QMainWindow):
                 )
         self._active_owner = self._sync_owner
         self._populate_owners(self._active_owner)
+        self._sync_is_manual = False
         self.refresh_views()
+        # Threshold reminders react to the fresh snapshot immediately instead
+        # of waiting for the next 30-second scheduler tick.
+        self._evaluate_due_reminders(datetime.now())
 
     def _catalog_failed(self, trace: str) -> None:
         refresh = self.runtime.catalog.last_refresh(self._sync_owner) or {}
@@ -1848,13 +2097,25 @@ class MainWindow(QMainWindow):
             local_count=local_count,
             measured_at=str(refresh.get("measured_at") or ""),
         )
-        self._append_terminal("ERROR", "Catálogo", technical_summary(trace))
+        self._append_terminal(
+            "ERROR",
+            "Catálogo",
+            "Usuario {} · DSN {} · {}".format(
+                self._sync_owner,
+                self.runtime.settings.impala.dsn,
+                technical_summary(trace),
+            ),
+        )
         self._append_terminal("WARNING", "Continuidad local", failure.message)
+        self._refresh_mode_status()
+        self._refresh_last_refresh()
         local_status = "usando copia local" if local_count else "sin copia local"
         self.statusBar().showMessage(
             "{} · {}".format(failure.title, local_status), 10000
         )
-        QMessageBox.warning(self, failure.title, failure.message)
+        if self._sync_is_manual:
+            QMessageBox.warning(self, failure.title, failure.message)
+        self._sync_is_manual = False
         if self.tray.isVisible():
             self.tray.showMessage(
                 "Keeper · {}".format(failure.title),
@@ -1866,6 +2127,10 @@ class MainWindow(QMainWindow):
                 QSystemTrayIcon.MessageIcon.Warning,
                 12000,
             )
+
+        # A connection failure must not disable risk alerts based on the last
+        # valid local snapshot.
+        self._evaluate_due_reminders(datetime.now())
 
     def _worker_failed(self, trace: str) -> None:
         self._append_terminal("ERROR", "Sistema", technical_summary(trace))
@@ -1886,6 +2151,7 @@ class MainWindow(QMainWindow):
         self._busy = busy
         self.refresh_button.setEnabled(not busy)
         self.owner_combo.setEnabled(not busy)
+        self.dsn_combo.setEnabled(not busy)
         if hasattr(self, "recovery_button"):
             self.recovery_button.setEnabled(
                 not busy
@@ -2329,8 +2595,12 @@ class MainWindow(QMainWindow):
 
     def _refresh_reminders(self) -> None:
         settings = self.runtime.settings.reminders
-        evaluator = ReminderEvaluator(settings)
-        risks = evaluator.candidates(self._visible_entries())
+        evaluator = ReminderEvaluator(
+            settings,
+            self.runtime.settings.risk_window_start_day,
+            self.runtime.settings.risk_window_end_day,
+        )
+        risks = evaluator.candidates(self._owner_entries())
         policy_state = ""
         if settings.muted_until_date == datetime.now().date().isoformat():
             policy_state = " · silenciados por hoy"
@@ -2350,18 +2620,19 @@ class MainWindow(QMainWindow):
         )
         self.reminder_schedule_table.setRowCount(len(settings.rules))
         for row, rule in enumerate(settings.rules):
+            trigger, schedule, threshold = reminder_rule_display(
+                rule, self.runtime.settings.risk_window_start_day
+            )
             values = (
-                WEEK_LABELS.get(rule.week_of_month, rule.week_of_month),
-                DAY_LABELS.get(rule.weekday, str(rule.weekday)),
-                "{:02d}:{:02d}".format(
-                    rule.notification_hour, rule.notification_minute
-                ),
-                "{} días".format(rule.minimum_age_days),
-                "Activo" if settings.enabled else "Pausado",
+                trigger,
+                schedule,
+                threshold,
+                reminder_rule_status(rule, settings.enabled),
             )
             for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
-                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if column != 1:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 self.reminder_schedule_table.setItem(row, column, item)
         self.reminder_table.setRowCount(len(risks))
         for row, risk in enumerate(risks):
@@ -2382,21 +2653,32 @@ class MainWindow(QMainWindow):
         rule_ids = []
         for notification in notifications:
             rule_ids.append(notification.rule.rule_id)
+        start_day = self.runtime.settings.risk_window_start_day
+        end_day = self.runtime.settings.risk_window_end_day
         risks = [
-            classify_entry(entry)
-            for entry in self._visible_entries()
-            if entry.age_days >= 10
+            risk
+            for notification in notifications
+            for risk in notification.risks
         ]
         risks_by_table = {risk.entry.table_name: risk for risk in risks}
-        soon = sum(1 for risk in risks if 10 <= risk.entry.age_days <= 13)
-        urgent = sum(1 for risk in risks if 14 <= risk.entry.age_days <= 15)
-        critical = sum(1 for risk in risks if risk.entry.age_days >= 16)
+        risks = list(risks_by_table.values())
+        soon = sum(1 for risk in risks if 10 <= risk.entry.age_days < start_day)
+        urgent = sum(
+            1 for risk in risks if start_day <= risk.entry.age_days <= end_day
+        )
+        critical = sum(1 for risk in risks if risk.entry.age_days > end_day)
         self._active_reminder_rule_ids = list(dict.fromkeys(rule_ids))
         self._active_reminder_tables = list(risks_by_table)
         self._active_reminder_owner = self._active_owner
+        bands = []
+        if start_day > 10:
+            bands.append("10–{} días: {}".format(start_day - 1, soon))
+        bands.append("{}–{} días: {}".format(start_day, end_day, urgent))
+        bands.append("{}+ días: {}".format(end_day + 1, critical))
         self.reminder_action_summary.setText(
-            "{} tablas requieren atención · 10–13 días: {} · 14–15 días: {} · "
-            "16+ días: {}".format(len(risks), soon, urgent, critical)
+            "{} tablas requieren atención · {}".format(
+                len(risks), " · ".join(bands)
+            )
         )
         self.reminder_action_banner.show()
         self.tray_open_risks_action.setEnabled(bool(risks))
@@ -2420,8 +2702,8 @@ class MainWindow(QMainWindow):
         self.table.blockSignals(True)
         for row in range(self.table.rowCount()):
             is_risk = self.table.item(row, 1).text() in tables
-            self.table.item(row, 0).setCheckState(
-                Qt.CheckState.Checked if is_risk else Qt.CheckState.Unchecked
+            self._set_selection_checked(
+                self.table.item(row, 0), is_risk
             )
             if is_risk and first_row < 0:
                 first_row = row
@@ -2506,10 +2788,29 @@ class MainWindow(QMainWindow):
 
     def _refresh_mode_status(self) -> None:
         if self.runtime.settings.impala_ready:
-            self.mode_label.setText("● Impala · {}".format(self.runtime.settings.impala.dsn))
+            dsn = self.runtime.settings.impala.dsn
+            refresh = self.runtime.catalog.last_refresh(self._active_owner) or {}
+            if refresh.get("status") == "unavailable":
+                self.mode_label.setText("● IMPALA NO DISPONIBLE")
+                self.mode_label.setStyleSheet("color:#FFBE55; font-weight:800;")
+            elif refresh:
+                self.mode_label.setText("● IMPALA DISPONIBLE")
+                self.mode_label.setStyleSheet("color:#49D9A8; font-weight:800;")
+            else:
+                self.mode_label.setText("● DSN LISTO")
+                self.mode_label.setStyleSheet("color:#53DDF5; font-weight:800;")
+            self.sidebar_dsn_label.setText(
+                "DSN\n{}".format(
+                    dsn.replace("-", "-\u200b").replace("_", "_\u200b")
+                )
+            )
+            self.sidebar_dsn_label.setToolTip("DSN activo: {}".format(dsn))
             self.subtitle.setText("Snapshot local con continuidad entre cargas de Impala")
         else:
-            self.mode_label.setText("● Impala · sin DSN")
+            self.mode_label.setText("● IMPALA SIN CONEXIÓN")
+            self.mode_label.setStyleSheet("color:#FF796F; font-weight:800;")
+            self.sidebar_dsn_label.setText("DSN\nNo detectado")
+            self.sidebar_dsn_label.setToolTip("")
             self.subtitle.setText("No se detectó un DSN ODBC de Impala")
 
     def _refresh_last_refresh(self) -> None:
@@ -2553,6 +2854,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Configuración", str(error))
             return
         self._populate_owners(self._active_owner)
+        self._populate_dsns()
         self.refresh_views()
         self._append_terminal("SUCCESS", "Configuración", "Cambios guardados")
         self._dispatch_queue()
@@ -2616,9 +2918,15 @@ class MainWindow(QMainWindow):
             and needs_refresh
         ):
             self.refresh_catalog(self._active_owner)
+            return
+        self._evaluate_due_reminders(now)
+
+    def _evaluate_due_reminders(self, now: datetime) -> None:
         notifications = ReminderEvaluator(
-            self.runtime.settings.reminders
-        ).due_notifications(now, self._visible_entries())
+            self.runtime.settings.reminders,
+            self.runtime.settings.risk_window_start_day,
+            self.runtime.settings.risk_window_end_day,
+        ).due_notifications(now, self._owner_entries())
         if notifications:
             self._show_actionable_reminder(notifications)
         for notification in notifications:
@@ -2628,7 +2936,7 @@ class MainWindow(QMainWindow):
             ).format(
                 len(notification.risks),
                 self._active_owner,
-                rule.minimum_age_days,
+                notification.minimum_age_days,
                 self.reminder_action_summary.text(),
             )
             self.tray.showMessage(
@@ -2637,14 +2945,17 @@ class MainWindow(QMainWindow):
                 QSystemTrayIcon.MessageIcon.Warning,
                 12000,
             )
-            rule.last_notified_slot = "{}@{:02d}:{:02d}".format(
-                now.date().isoformat(),
-                rule.notification_hour,
-                rule.notification_minute,
-            )
+            rule.last_notified_slot = notification.slot
             self._append_terminal("WARNING", "Recordatorios", message)
         if notifications:
-            self.runtime.settings_store.save(self.runtime.settings)
+            try:
+                self.runtime.settings_store.save(self.runtime.settings)
+            except (OSError, TypeError, ValueError) as error:
+                self._append_terminal(
+                    "ERROR",
+                    "Recordatorios",
+                    "No fue posible guardar el estado del aviso: {}".format(error),
+                )
             self._refresh_reminders()
 
     def _tray_activated(self, reason) -> None:

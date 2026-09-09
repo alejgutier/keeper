@@ -5,6 +5,7 @@ import random
 from typing import List
 
 from keeper_engine import CatalogEntry, DbApiExecutor, LocalCatalogStore, QualifiedTable
+from keeper_engine.identifiers import sql_literal, validate_principal
 
 from .config import ImpalaSettings
 
@@ -41,13 +42,21 @@ def choose_impala_dsn(candidates: tuple[str, ...]) -> str:
     return random.SystemRandom().choice(candidates) if candidates else ""
 
 
+def validate_impala_dsn(value: str) -> str:
+    candidate = value.strip()
+    if not candidate or not _SAFE_DSN.fullmatch(candidate):
+        raise ValueError(
+            "El nombre del DSN está vacío o contiene caracteres no permitidos"
+        )
+    return candidate
+
+
 class OdbcConnectionFactory:
     def __init__(self, settings: ImpalaSettings) -> None:
         self.settings = settings
 
     def __call__(self):
-        if not self.settings.dsn or not _SAFE_DSN.fullmatch(self.settings.dsn):
-            raise ValueError("El nombre del DSN está vacío o contiene caracteres no permitidos")
+        dsn = validate_impala_dsn(self.settings.dsn)
         try:
             import pyodbc
         except ImportError as error:
@@ -55,7 +64,7 @@ class OdbcConnectionFactory:
                 "Falta pyodbc. Instale Keeper con el extra [impala]."
             ) from error
         return pyodbc.connect(
-            "DSN={}".format(self.settings.dsn),
+            "DSN={}".format(dsn),
             autocommit=True,
             timeout=self.settings.connection_timeout_seconds,
         )
@@ -75,12 +84,12 @@ class ImpalaCatalogSynchronizer:
         self.source_table = QualifiedTable.parse(source_table)
 
     def refresh(self, owner: str) -> int:
-        requested_owner = owner.strip()
+        requested_owner = validate_principal(owner.strip())
         try:
-            result = self.executor.query(
-                self.snapshot_sql(),
-                (requested_owner,),
-            )
+            # The Cloudera Impala ODBC driver executes this CTE through
+            # SQLExecDirect and does not bind ``?`` markers reliably. Render a
+            # validated principal as an escaped SQL literal instead.
+            result = self.executor.query(self.snapshot_sql(requested_owner))
         except Exception as error:
             self.store.record_refresh_failure(str(error), owner=requested_owner)
             raise
@@ -149,8 +158,9 @@ class ImpalaCatalogSynchronizer:
         )
         return len(entries)
 
-    def snapshot_sql(self) -> str:
+    def snapshot_sql(self, owner: str) -> str:
         table = self.source_table.sql
+        owner_literal = sql_literal(validate_principal(owner.strip()))
         return f"""
 WITH latest_ingestion AS (
     SELECT ingestion_year, ingestion_month, ingestion_day
@@ -184,7 +194,7 @@ catalog_rows AS (
        AND t.ingestion_month = i.ingestion_month
        AND t.ingestion_day = i.ingestion_day
     CROSS JOIN latest_measurement m
-    WHERE t.autor = ?
+    WHERE t.autor = {owner_literal}
 )
 SELECT
     table_name, owner, age_days, size_gb, file_format,

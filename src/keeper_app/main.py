@@ -13,6 +13,7 @@ from .config import app_data_dir
 from .main_window import MainWindow
 from .runtime import KeeperRuntime
 from .splash import create_splash
+from .theme import APP_STYLE
 
 
 def _close_nuitka_onefile_splash() -> None:
@@ -37,6 +38,11 @@ def main() -> int:
     QCoreApplication.setOrganizationName("Keeper")
     QCoreApplication.setApplicationName("Keeper")
     app = QApplication(sys.argv)
+    # Fusion plus an application-wide stylesheet keeps combo popups and
+    # QMessageBox/QInputDialog windows readable regardless of the Windows
+    # light/dark palette.  This must happen before any startup message box.
+    app.setStyle("Fusion")
+    app.setStyleSheet(APP_STYLE)
     app.setApplicationDisplayName("Keeper")
     app.setQuitOnLastWindowClosed(False)
     app.setWindowIcon(QIcon(str(Path(__file__).parent / "resources" / "keeper.svg")))

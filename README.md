@@ -41,7 +41,8 @@ python run_keeper.py
 
 Keeper inicia buscando los DSN ODBC de Impala instalados en Windows. Excluye perfiles cuyo nombre
 o controlador contenga `sample`, prioriza `impala-virtual-prd` y, si no existe, selecciona otro DSN
-de Impala disponible. La primera sincronizacion se ejecuta en segundo plano para el usuario de la
+de Impala disponible. El encabezado permite cambiar entre los DSN detectados sin abrir la
+configuracion. La primera sincronizacion se ejecuta en segundo plano para el usuario de la
 sesion del PC. Si Impala no responde, Keeper conserva el ultimo snapshot local valido, pero no
 ejecuta mantenimiento hasta recuperar la conexion.
 
@@ -74,8 +75,8 @@ compiladores durante el proceso.
 
 ## Funciones conservadas
 
-- usuario inicial tomado de la sesion del PC y opcion para consultar otro usuario;
-- autodescubrimiento del DSN ODBC y snapshots separados por usuario;
+- usuario inicial tomado de la sesion del PC, filtro SQL seguro y opcion para consultar otro usuario;
+- autodescubrimiento y selector del DSN ODBC, con snapshots separados por usuario;
 - snapshot local SQLite y conciliacion con las dos cargas diarias de la tabla central;
 - continuidad local cuando Impala o la carga central no estan disponibles;
 - compute stats completo e incremental para particiones pendientes;
@@ -90,8 +91,11 @@ compiladores durante el proceso.
 - terminal alineada y filtrable por nivel, busqueda, SQL/detalles opcionales, copia y descarga;
 - historial filtrable por usuario, equipo, operacion, resultado, tabla y fechas, con exportacion
   de auditoria en CSV o JSON;
-- multiples recordatorios configurables con acciones para abrir riesgos, posponer una hora o
-  silenciar el resto del dia;
+- recordatorios por umbral automático, día semanal, fecha específica o semana del mes, con
+  acciones para abrir riesgos, posponer una hora o silenciar el resto del día;
+- actualizaciones automáticas del catálogo a las 10:00 y 15:00 de forma predeterminada, con
+  horarios editables por el usuario y reintento cuando la carga central todavía no está lista;
+- ventana de riesgo configurable y tarjetas de volumen total y volumen seleccionado;
 - splash y bandeja del sistema con accesos a los recordatorios activos.
 
 ## Validacion minima

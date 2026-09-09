@@ -1,17 +1,20 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import date
 from typing import Dict, Iterable, List, Optional
 
-from PySide6.QtCore import QTime
+from PySide6.QtCore import QDate, Qt, QTime
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
+    QDateEdit,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -45,17 +48,144 @@ DAY_LABELS = {
     6: "Domingo",
 }
 
+TRIGGER_LABELS = {
+    "threshold": "Umbral automático",
+    "weekly": "Día semanal",
+    "date": "Fecha específica",
+    "monthly_week": "Semana del mes",
+}
+
+
+def reminder_rule_display(
+    rule: ReminderRule,
+    risk_window_start_day: int,
+) -> tuple[str, str, str]:
+    trigger = TRIGGER_LABELS.get(rule.trigger_type, rule.trigger_type)
+    time_text = "{:02d}:{:02d}".format(
+        rule.notification_hour, rule.notification_minute
+    )
+    if rule.trigger_type == "threshold":
+        schedule = "Inmediato al detectar riesgo"
+    elif rule.trigger_type == "date":
+        try:
+            date_text = date.fromisoformat(rule.notification_date).strftime("%d/%m/%Y")
+        except ValueError:
+            date_text = rule.notification_date or "Sin fecha"
+        schedule = "{} · {}".format(date_text, time_text)
+    elif rule.trigger_type == "weekly":
+        schedule = "Cada {} · {}".format(
+            DAY_LABELS.get(rule.weekday, str(rule.weekday)), time_text
+        )
+    else:
+        schedule = "{} · {} · {}".format(
+            WEEK_LABELS.get(rule.week_of_month, rule.week_of_month),
+            DAY_LABELS.get(rule.weekday, str(rule.weekday)),
+            time_text,
+        )
+    if rule.trigger_type == "threshold" or rule.follow_risk_window:
+        threshold = "Inicio de riesgo · {} días".format(risk_window_start_day)
+    else:
+        threshold = "Desde {} días".format(rule.minimum_age_days)
+    return trigger, schedule, threshold
+
+
+def reminder_rule_status(
+    rule: ReminderRule,
+    enabled: bool,
+    today: Optional[date] = None,
+) -> str:
+    if not enabled:
+        return "Pausado"
+    if rule.trigger_type == "threshold":
+        return "Vigilando"
+    if rule.trigger_type != "date":
+        return "Programado"
+    try:
+        target = date.fromisoformat(rule.notification_date)
+    except ValueError:
+        return "Revisar"
+    current = today or date.today()
+    if target < current:
+        return "Finalizado"
+    if target == current and rule.last_notified_slot.startswith(current.isoformat()):
+        return "Enviado"
+    return "Programado"
+
+
+class RiskWindowDialog(QDialog):
+    def __init__(self, start_day: int, end_day: int, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Ventana de riesgo")
+        self.setMinimumWidth(420)
+        layout = QVBoxLayout(self)
+        explanation = QLabel(
+            "Define cuándo una tabla entra en acción prioritaria. Las tablas que "
+            "superen el día final se mostrarán como críticas."
+        )
+        explanation.setWordWrap(True)
+        layout.addWidget(explanation)
+        form = QFormLayout()
+        self.start_day = QSpinBox()
+        self.start_day.setRange(1, 365)
+        self.start_day.setSuffix(" días")
+        self.start_day.setValue(start_day)
+        self.end_day = QSpinBox()
+        self.end_day.setRange(1, 365)
+        self.end_day.setSuffix(" días")
+        self.end_day.setValue(end_day)
+        form.addRow("Día inicial", self.start_day)
+        form.addRow("Día final", self.end_day)
+        layout.addLayout(form)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self._validate_and_accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _validate_and_accept(self) -> None:
+        if self.end_day.value() < self.start_day.value():
+            QMessageBox.warning(
+                self,
+                "Ventana no válida",
+                "El día final debe ser igual o mayor que el día inicial.",
+            )
+            return
+        self.accept()
+
+    def values(self) -> tuple[int, int]:
+        return self.start_day.value(), self.end_day.value()
+
 
 class ReminderRuleDialog(QDialog):
     def __init__(
         self,
         rule: Optional[ReminderRule] = None,
         parent=None,
+        *,
+        risk_window_start_day: int = 14,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Configurar recordatorio")
+        self.resize(540, 390)
         self._source = deepcopy(rule or ReminderRule())
-        form = QFormLayout(self)
+        self._risk_window_start_day = risk_window_start_day
+        root = QVBoxLayout(self)
+        intro = QLabel(
+            "El aviso puede reaccionar automáticamente al umbral de riesgo o "
+            "ejecutarse en un día, fecha o semana concreta."
+        )
+        intro.setWordWrap(True)
+        root.addWidget(intro)
+        form = QFormLayout()
+        self.rule_form = form
+        self.trigger = QComboBox()
+        for value in ("threshold", "weekly", "date", "monthly_week"):
+            self.trigger.addItem(TRIGGER_LABELS[value], value)
+        self.trigger.setCurrentIndex(
+            max(0, self.trigger.findData(self._source.trigger_type))
+        )
         self.week = QComboBox()
         for value, label in WEEK_LABELS.items():
             self.week.addItem(label, value)
@@ -64,6 +194,11 @@ class ReminderRuleDialog(QDialog):
         for value, label in DAY_LABELS.items():
             self.day.addItem(label, value)
         self.day.setCurrentIndex(max(0, self.day.findData(self._source.weekday)))
+        self.date = QDateEdit()
+        self.date.setCalendarPopup(True)
+        self.date.setDisplayFormat("dd/MM/yyyy")
+        source_date = QDate.fromString(self._source.notification_date, "yyyy-MM-dd")
+        self.date.setDate(source_date if source_date.isValid() else QDate.currentDate())
         self.minimum_age = QSpinBox()
         self.minimum_age.setRange(0, 60)
         self.minimum_age.setSuffix(" días")
@@ -76,25 +211,61 @@ class ReminderRuleDialog(QDialog):
                 self._source.notification_minute,
             )
         )
+        self.threshold_help = QLabel(
+            "Usará automáticamente el inicio de la ventana de riesgo: {} días. "
+            "Se evalúa al actualizar el catálogo y evita repetir durante el día "
+            "el mismo conjunto de tablas."
+            .format(self._risk_window_start_day)
+        )
+        self.threshold_help.setWordWrap(True)
+        self.threshold_help.setObjectName("DialogHint")
+        form.addRow("Tipo de aviso", self.trigger)
         form.addRow("Semana del mes", self.week)
         form.addRow("Día", self.day)
+        form.addRow("Fecha", self.date)
         form.addRow("Tablas desde", self.minimum_age)
         form.addRow("Hora", self.notification_time)
+        form.addRow("", self.threshold_help)
+        root.addLayout(form)
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save
             | QDialogButtonBox.StandardButton.Cancel
         )
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
-        form.addRow(buttons)
+        root.addWidget(buttons)
+        self.trigger.currentIndexChanged.connect(self._update_visible_fields)
+        self._update_visible_fields()
+
+    def _set_field_visible(self, field: QWidget, visible: bool) -> None:
+        label = self._form_label(field)
+        if label is not None:
+            label.setVisible(visible)
+        field.setVisible(visible)
+
+    def _form_label(self, field: QWidget):
+        return self.rule_form.labelForField(field)
+
+    def _update_visible_fields(self, *_args) -> None:
+        trigger = str(self.trigger.currentData())
+        self._set_field_visible(self.week, trigger == "monthly_week")
+        self._set_field_visible(self.day, trigger in {"weekly", "monthly_week"})
+        self._set_field_visible(self.date, trigger == "date")
+        self._set_field_visible(self.minimum_age, trigger != "threshold")
+        self._set_field_visible(self.notification_time, trigger != "threshold")
+        self.threshold_help.setVisible(trigger == "threshold")
 
     def rule(self) -> ReminderRule:
         selected_time = self.notification_time.time()
+        trigger = str(self.trigger.currentData())
         return ReminderRule(
             rule_id=self._source.rule_id,
+            trigger_type=trigger,
             week_of_month=str(self.week.currentData()),
             weekday=int(self.day.currentData()),
+            notification_date=self.date.date().toString("yyyy-MM-dd"),
             minimum_age_days=self.minimum_age.value(),
+            follow_risk_window=trigger == "threshold",
             notification_hour=selected_time.hour(),
             notification_minute=selected_time.minute(),
             last_notified_slot=self._source.last_notified_slot,
@@ -110,8 +281,9 @@ class SettingsDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Configuración de Keeper")
-        self.resize(650, 560)
+        self.resize(760, 640)
         self._settings = deepcopy(settings)
+        self._risk_window_start_day = settings.risk_window_start_day
         self._reminder_rules = deepcopy(settings.reminders.rules)
         root = QVBoxLayout(self)
         tabs = QTabWidget()
@@ -127,7 +299,19 @@ class SettingsDialog(QDialog):
         self.parallel = QSpinBox()
         self.parallel.setRange(1, 4)
         self.parallel.setValue(settings.max_parallel_jobs)
-        self.refresh_times = QLineEdit(", ".join(settings.refresh_times))
+        configured_times = list(settings.refresh_times[:2])
+        while len(configured_times) < 2:
+            configured_times.append(("10:00", "15:00")[len(configured_times)])
+        first_time = QTime.fromString(configured_times[0], "HH:mm")
+        second_time = QTime.fromString(configured_times[1], "HH:mm")
+        self.refresh_time_1 = QTimeEdit()
+        self.refresh_time_1.setDisplayFormat("HH:mm")
+        self.refresh_time_1.setTime(first_time if first_time.isValid() else QTime(10, 0))
+        self.refresh_time_2 = QTimeEdit()
+        self.refresh_time_2.setDisplayFormat("HH:mm")
+        self.refresh_time_2.setTime(
+            second_time if second_time.isValid() else QTime(15, 0)
+        )
         self.tray = QCheckBox("Mantener Keeper en ejecución al cerrar la ventana")
         self.tray.setChecked(settings.minimize_to_tray)
         self.automatic_recovery = QCheckBox(
@@ -144,7 +328,8 @@ class SettingsDialog(QDialog):
         self.backup_retention.setValue(settings.backup_retention_hours)
         form.addRow("Usuario del equipo", self.default_owner)
         form.addRow("Trabajos simultáneos", self.parallel)
-        form.addRow("Actualizar catálogo (HH:MM)", self.refresh_times)
+        form.addRow("Primera actualización", self.refresh_time_1)
+        form.addRow("Segunda actualización", self.refresh_time_2)
         form.addRow("Retención del backup", self.backup_retention)
         form.addRow("", self.tray)
         form.addRow("", self.automatic_recovery)
@@ -184,16 +369,18 @@ class SettingsDialog(QDialog):
         reminders_layout = QVBoxLayout(reminders)
         self.reminders_enabled = QCheckBox("Activar notificaciones")
         self.reminders_enabled.setChecked(settings.reminders.enabled)
+        self.reminders_enabled.stateChanged.connect(self._render_reminders)
         reminders_layout.addWidget(self.reminders_enabled)
         explanation = QLabel(
-            "Puede combinar varios avisos. Cada uno define semana, día, hora y la "
-            "antigüedad mínima de las tablas que se deben recrear."
+            "Combine avisos por umbral, día semanal, fecha específica o semana del "
+            "mes. El umbral automático sigue la ventana de riesgo configurada."
         )
         explanation.setWordWrap(True)
         reminders_layout.addWidget(explanation)
         self.reminder_rules = QTableWidget(0, 4)
+        self.reminder_rules.setObjectName("ReminderRulesTable")
         self.reminder_rules.setHorizontalHeaderLabels(
-            ("Semana", "Día", "Desde", "Hora")
+            ("Tipo de aviso", "Programación", "Umbral", "Estado")
         )
         self.reminder_rules.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.reminder_rules.setSelectionBehavior(
@@ -203,6 +390,19 @@ class SettingsDialog(QDialog):
             QAbstractItemView.SelectionMode.SingleSelection
         )
         self.reminder_rules.verticalHeader().setVisible(False)
+        self.reminder_rules.verticalHeader().setDefaultSectionSize(44)
+        self.reminder_rules.setAlternatingRowColors(True)
+        self.reminder_rules.setShowGrid(False)
+        self.reminder_rules.setWordWrap(True)
+        self.reminder_rules.setMinimumHeight(210)
+        self.reminder_rules.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        rules_header = self.reminder_rules.horizontalHeader()
+        rules_header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        rules_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        rules_header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        rules_header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         self.reminder_rules.doubleClicked.connect(self._edit_reminder)
         reminders_layout.addWidget(self.reminder_rules, 1)
         rule_actions = QHBoxLayout()
@@ -232,23 +432,31 @@ class SettingsDialog(QDialog):
     def settings(self) -> AppSettings:
         return self._settings
 
-    def _render_reminders(self) -> None:
+    def _render_reminders(self, *_args) -> None:
         self.reminder_rules.setRowCount(len(self._reminder_rules))
         for row, rule in enumerate(self._reminder_rules):
+            trigger, schedule, threshold = reminder_rule_display(
+                rule, self._risk_window_start_day
+            )
             values = (
-                WEEK_LABELS[rule.week_of_month],
-                DAY_LABELS[rule.weekday],
-                "{} días".format(rule.minimum_age_days),
-                "{:02d}:{:02d}".format(
-                    rule.notification_hour, rule.notification_minute
+                trigger,
+                schedule,
+                threshold,
+                reminder_rule_status(
+                    rule, self.reminders_enabled.isChecked()
                 ),
             )
             for column, value in enumerate(values):
-                self.reminder_rules.setItem(row, column, QTableWidgetItem(value))
-        self.reminder_rules.resizeColumnsToContents()
+                item = QTableWidgetItem(value)
+                if column != 1:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.reminder_rules.setItem(row, column, item)
 
     def _add_reminder(self) -> None:
-        dialog = ReminderRuleDialog(parent=self)
+        dialog = ReminderRuleDialog(
+            parent=self,
+            risk_window_start_day=self._risk_window_start_day,
+        )
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self._reminder_rules.append(dialog.rule())
             self._render_reminders()
@@ -257,7 +465,11 @@ class SettingsDialog(QDialog):
         row = self.reminder_rules.currentRow()
         if row < 0 or row >= len(self._reminder_rules):
             return
-        dialog = ReminderRuleDialog(self._reminder_rules[row], self)
+        dialog = ReminderRuleDialog(
+            self._reminder_rules[row],
+            self,
+            risk_window_start_day=self._risk_window_start_day,
+        )
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self._reminder_rules[row] = dialog.rule()
             self._render_reminders()
@@ -281,9 +493,12 @@ class SettingsDialog(QDialog):
         value = deepcopy(self._settings)
         value.default_owner = self._settings.default_owner
         value.max_parallel_jobs = self.parallel.value()
-        value.refresh_times = [
-            part.strip() for part in self.refresh_times.text().split(",") if part.strip()
-        ]
+        value.refresh_times = sorted(
+            [
+                self.refresh_time_1.time().toString("HH:mm"),
+                self.refresh_time_2.time().toString("HH:mm"),
+            ]
+        )
         value.minimize_to_tray = self.tray.isChecked()
         value.automatic_recovery = self.automatic_recovery.isChecked()
         value.automatic_backup_cleanup = self.automatic_backup_cleanup.isChecked()

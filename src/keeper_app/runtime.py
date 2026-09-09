@@ -27,7 +27,12 @@ from .config import (
     system_computer_name,
     system_username,
 )
-from .impala import build_impala_services, choose_impala_dsn, discover_impala_dsns
+from .impala import (
+    build_impala_services,
+    choose_impala_dsn,
+    discover_impala_dsns,
+    validate_impala_dsn,
+)
 
 
 @dataclass(frozen=True)
@@ -59,7 +64,13 @@ class KeeperRuntime:
         settings_changed = self.settings.default_owner != self.pc_username
         self.settings.default_owner = self.pc_username
         self.impala_dsns = discover_impala_dsns()
-        selected_dsn = choose_impala_dsn(self.impala_dsns)
+        configured_dsn = self.settings.impala.dsn.strip()
+        discovered_by_name = {
+            candidate.casefold(): candidate for candidate in self.impala_dsns
+        }
+        selected_dsn = discovered_by_name.get(configured_dsn.casefold())
+        if not selected_dsn:
+            selected_dsn = choose_impala_dsn(self.impala_dsns)
         if selected_dsn and self.settings.impala.dsn != selected_dsn:
             self.settings.impala.dsn = selected_dsn
             settings_changed = True
@@ -74,6 +85,30 @@ class KeeperRuntime:
         settings.validate()
         self.settings_store.save(settings)
         self.settings = settings
+
+    def select_impala_dsn(self, dsn: str) -> bool:
+        """Persist one of the detected DSNs without connecting on the UI thread."""
+        candidate = validate_impala_dsn(dsn)
+        detected = {
+            value.casefold(): value for value in self.impala_dsns
+        }
+        selected = detected.get(candidate.casefold())
+        if selected is None and candidate.casefold() != self.settings.impala.dsn.casefold():
+            raise ValueError(
+                "El DSN seleccionado ya no está disponible. Abra Configuración para "
+                "volver a detectarlo."
+            )
+        selected = selected or candidate
+        if selected == self.settings.impala.dsn:
+            return False
+        previous = self.settings.impala.dsn
+        self.settings.impala.dsn = selected
+        try:
+            self.settings_store.save(self.settings)
+        except Exception:
+            self.settings.impala.dsn = previous
+            raise
+        return True
 
     def refresh_catalog(self, owner: Optional[str] = None) -> int:
         self._require_impala("sincronizar el catálogo")
