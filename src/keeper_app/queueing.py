@@ -240,6 +240,7 @@ class OperationQueue:
     def retry_failed(self, queue_ids: Optional[Iterable[str]] = None) -> EnqueueResult:
         selected = set(queue_ids or ())
         retry_all = queue_ids is None
+        retry_batch_id = uuid.uuid4().hex[:8]
         with self._lock:
             failed = [
                 replace(item)
@@ -261,7 +262,7 @@ class OperationQueue:
                     continue
                 retry = QueueItem(
                     queue_id=uuid.uuid4().hex[:12],
-                    batch_id=original.batch_id,
+                    batch_id=retry_batch_id,
                     operation=original.operation,
                     entry=original.entry,
                     options=dict(original.options),

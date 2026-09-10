@@ -205,58 +205,76 @@ class ImpalaCatalogSynchronizer:
     def snapshot_sql(self, owner: str, row_limit: Optional[int] = None) -> str:
         table = self.source_table.sql
         owner_literal = sql_literal(validate_principal(owner.strip()))
+        # The LIMIT inside latest_ingestion chooses one central load partition;
+        # it never limits the user's catalog rows. Only test_source supplies a
+        # final row_limit so configuration checks remain lightweight.
         statement = f"""
 WITH latest_ingestion AS (
-    SELECT ingestion_year, ingestion_month, ingestion_day
+    SELECT
+        ingestion_year,
+        ingestion_month,
+        ingestion_day
     FROM {table}
-    GROUP BY ingestion_year, ingestion_month, ingestion_day
-    ORDER BY ingestion_year DESC, ingestion_month DESC, ingestion_day DESC
+    GROUP BY
+        ingestion_year,
+        ingestion_month,
+        ingestion_day
+    ORDER BY
+        ingestion_year DESC,
+        ingestion_month DESC,
+        ingestion_day DESC
     LIMIT 1
 ),
-latest_measurement AS (
-    SELECT MAX(t.fecha_medicion) AS measured_at
+latest_partition AS (
+    SELECT
+        t.zona,
+        t.tabla,
+        t.autor,
+        t.fecha_medicion,
+        t.fecha_creacion,
+        t.tamano,
+        t.formato_parquet,
+        t.particiones,
+        t.estadisticas_actualizadas
     FROM {table} t
     INNER JOIN latest_ingestion i
         ON t.ingestion_year = i.ingestion_year
        AND t.ingestion_month = i.ingestion_month
        AND t.ingestion_day = i.ingestion_day
+),
+latest_measurement AS (
+    SELECT
+        1 AS join_key,
+        MAX(fecha_medicion) AS measured_at
+    FROM latest_partition
 ),
 catalog_rows AS (
     SELECT
-        concat_ws('.', t.zona, t.tabla) AS table_name,
-        t.autor AS owner,
-        datediff(t.fecha_medicion, t.fecha_creacion) AS age_days,
-        round(t.tamano, 2) AS size_gb,
-        CASE WHEN CAST(t.formato_parquet AS STRING) = '1'
+        1 AS join_key,
+        concat_ws('.', zona, tabla) AS table_name,
+        autor AS owner,
+        datediff(fecha_medicion, fecha_creacion) AS age_days,
+        round(tamano, 2) AS size_gb,
+        CASE WHEN CAST(formato_parquet AS STRING) = '1'
              THEN 'PARQUET' ELSE 'TEXT' END AS file_format,
-        t.particiones AS is_partitioned,
-        t.estadisticas_actualizadas AS stats_state,
-        CAST(m.measured_at AS STRING) AS measured_at
-    FROM {table} t
-    INNER JOIN latest_ingestion i
-        ON t.ingestion_year = i.ingestion_year
-       AND t.ingestion_month = i.ingestion_month
-       AND t.ingestion_day = i.ingestion_day
-    CROSS JOIN latest_measurement m
-    WHERE t.autor = {owner_literal}
-      AND substr(t.tabla, 1, 9) != '__keeper_'
+        particiones AS is_partitioned,
+        estadisticas_actualizadas AS stats_state
+    FROM latest_partition
+    WHERE autor = {owner_literal}
+      AND substr(tabla, 1, 9) != '__keeper_'
 )
 SELECT
-    table_name, owner, age_days, size_gb, file_format,
-    is_partitioned, stats_state, measured_at
-FROM catalog_rows
-UNION ALL
-SELECT
-    CAST(NULL AS STRING) AS table_name,
-    CAST(NULL AS STRING) AS owner,
-    CAST(0 AS INT) AS age_days,
-    CAST(0 AS DOUBLE) AS size_gb,
-    CAST('' AS STRING) AS file_format,
-    CAST(0 AS TINYINT) AS is_partitioned,
-    CAST(0 AS TINYINT) AS stats_state,
+    c.table_name,
+    c.owner,
+    coalesce(c.age_days, CAST(0 AS INT)) AS age_days,
+    coalesce(c.size_gb, CAST(0 AS DOUBLE)) AS size_gb,
+    coalesce(c.file_format, CAST('' AS STRING)) AS file_format,
+    coalesce(c.is_partitioned, CAST(0 AS TINYINT)) AS is_partitioned,
+    coalesce(c.stats_state, CAST(0 AS TINYINT)) AS stats_state,
     CAST(m.measured_at AS STRING) AS measured_at
 FROM latest_measurement m
-WHERE NOT EXISTS (SELECT 1 FROM catalog_rows)
+LEFT JOIN catalog_rows c
+    ON m.join_key = c.join_key
 ORDER BY age_days DESC, size_gb DESC
 """.strip()
         if row_limit is not None:

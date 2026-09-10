@@ -48,7 +48,7 @@ def main() -> int:
         splash.close()
         QMessageBox.critical(None, "Keeper no pudo iniciar", str(error))
         return 1
-    window.show()
+    window.showMaximized()
 
     def finish_splash() -> None:
         splash.finish(window)

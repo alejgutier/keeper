@@ -27,11 +27,11 @@ from PySide6.QtGui import (
     QPainterPath,
     QPen,
     QPixmap,
+    QTextCursor,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
-    QCheckBox,
     QDialog,
     QFrame,
     QFileDialog,
@@ -144,6 +144,71 @@ def _navigation_icon(kind: str, size: int = 22) -> QIcon:
 
     painter.end()
     return QIcon(pixmap)
+
+
+def _operation_icon(kind: str, color: str = "#173242", size: int = 20) -> QIcon:
+    """Draw consistent, legible action icons without relying on font glyphs."""
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = QPen(QColor(color), 1.8)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+
+    if kind == "sync":
+        painter.drawArc(QRectF(3.0, 3.0, 14.0, 14.0), 30 * 16, 145 * 16)
+        painter.drawArc(QRectF(3.0, 3.0, 14.0, 14.0), 210 * 16, 145 * 16)
+        painter.drawLine(QPointF(15.6, 3.8), QPointF(17.5, 7.0))
+        painter.drawLine(QPointF(15.6, 3.8), QPointF(12.1, 4.2))
+        painter.drawLine(QPointF(4.4, 16.2), QPointF(2.5, 13.0))
+        painter.drawLine(QPointF(4.4, 16.2), QPointF(7.9, 15.8))
+    elif kind == "stats":
+        painter.drawLine(QPointF(3.0, 17.0), QPointF(17.0, 17.0))
+        painter.drawRoundedRect(QRectF(4.0, 10.0, 2.8, 6.5), 0.7, 0.7)
+        painter.drawRoundedRect(QRectF(8.6, 6.5, 2.8, 10.0), 0.7, 0.7)
+        painter.drawRoundedRect(QRectF(13.2, 3.0, 2.8, 13.5), 0.7, 0.7)
+    elif kind == "recreate":
+        painter.drawArc(QRectF(3.0, 3.0, 14.0, 14.0), 35 * 16, 285 * 16)
+        painter.drawLine(QPointF(15.7, 3.8), QPointF(17.7, 7.0))
+        painter.drawLine(QPointF(15.7, 3.8), QPointF(12.2, 4.1))
+    elif kind == "purge":
+        painter.drawLine(QPointF(5.0, 6.0), QPointF(15.0, 6.0))
+        painter.drawLine(QPointF(8.0, 3.8), QPointF(12.0, 3.8))
+        painter.drawRoundedRect(QRectF(6.0, 7.0, 8.0, 10.0), 1.2, 1.2)
+        painter.drawLine(QPointF(9.0, 9.2), QPointF(9.0, 14.8))
+        painter.drawLine(QPointF(11.0, 9.2), QPointF(11.0, 14.8))
+    elif kind == "owner":
+        painter.drawEllipse(QRectF(7.0, 2.8, 6.0, 6.0))
+        painter.drawArc(QRectF(4.0, 9.0, 12.0, 9.0), 0, 180 * 16)
+        painter.drawLine(QPointF(14.0, 13.0), QPointF(18.0, 13.0))
+        painter.drawLine(QPointF(16.0, 11.0), QPointF(18.0, 13.0))
+        painter.drawLine(QPointF(16.0, 15.0), QPointF(18.0, 13.0))
+
+    painter.end()
+    return QIcon(pixmap)
+
+
+_SORT_ROLE = int(Qt.ItemDataRole.UserRole) + 1
+
+
+class SortableTableItem(QTableWidgetItem):
+    """Table item with a typed sort key instead of display-text sorting."""
+
+    def __init__(self, text: object = "", sort_value: object = None) -> None:
+        super().__init__(str(text))
+        key = str(text).casefold() if sort_value is None else sort_value
+        self.setData(_SORT_ROLE, key)
+
+    def __lt__(self, other: QTableWidgetItem) -> bool:
+        left = self.data(_SORT_ROLE)
+        right = other.data(_SORT_ROLE)
+        try:
+            return left < right
+        except TypeError:
+            return str(left).casefold() < str(right).casefold()
 
 
 class EventBridge(QObject):
@@ -433,6 +498,7 @@ class MainWindow(QMainWindow):
         self._entries_by_name: Dict[str, CatalogEntry] = {}
         self._nav_buttons: List[QPushButton] = []
         self.operation_queue = OperationQueue()
+        self._progress_batch_id = ""
         self._queue_workers: Dict[str, FunctionWorker] = {}
         self._queue_cancellations: Dict[str, CancellationToken] = {}
         self._terminal_records: List[Dict[str, Any]] = []
@@ -538,7 +604,7 @@ class MainWindow(QMainWindow):
         self._add_nav(layout, "Cola", 1, "queue")
         self._add_nav(layout, "Historial", 2, "history")
         self._add_nav(layout, "Vigilancia", 3, "watch")
-        self._add_nav(layout, "Avisos", 4, "alerts")
+        self._add_nav(layout, "Recordatorios", 4, "alerts")
 
         layout.addSpacing(10)
         context = QLabel("CONTEXTO IMPALA")
@@ -571,8 +637,10 @@ class MainWindow(QMainWindow):
         self.dsn_combo.activated.connect(self._dsn_selected)
         layout.addWidget(self.dsn_combo)
 
-        self.refresh_button = QPushButton("↻  Sincronizar")
+        self.refresh_button = QPushButton("Sincronizar")
         self.refresh_button.setProperty("sidePrimary", True)
+        self.refresh_button.setIcon(_operation_icon("sync", "#07131F", 21))
+        self.refresh_button.setIconSize(QSize(19, 19))
         self.refresh_button.setToolTip(
             "Sincronizar ahora el catálogo de Impala para el usuario seleccionado"
         )
@@ -733,6 +801,10 @@ class MainWindow(QMainWindow):
             header_view.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
         self.table.itemChanged.connect(self._selection_changed)
         self.table.cellClicked.connect(self._row_clicked)
+        self.table.setSortingEnabled(True)
+        header_view.setSortIndicatorShown(True)
+        header_view.setSectionsClickable(True)
+        self.table.sortItems(3, Qt.SortOrder.DescendingOrder)
 
         actions = QHBoxLayout()
         actions.setContentsMargins(14, 10, 14, 10)
@@ -741,15 +813,21 @@ class MainWindow(QMainWindow):
         self.selection_label.setObjectName("SelectionCount")
         actions.addWidget(self.selection_label)
         actions.addStretch(1)
-        self.stats_button = QPushButton("▥  Compute stats")
+        self.stats_button = QPushButton("Compute stats")
+        self.stats_button.setProperty("actionRole", "stats")
+        self.stats_button.setIcon(_operation_icon("stats", "#FFFFFF"))
         self.stats_button.clicked.connect(self._open_stats)
-        self.recreate_button = QPushButton("↻  Recrear")
-        self.recreate_button.setProperty("primary", True)
+        self.recreate_button = QPushButton("Recrear")
+        self.recreate_button.setProperty("actionRole", "recreate")
+        self.recreate_button.setIcon(_operation_icon("recreate", "#FFFFFF"))
         self.recreate_button.clicked.connect(self._open_recreate)
-        self.purge_button = QPushButton("♲  Depurar")
-        self.purge_button.setProperty("danger", True)
+        self.purge_button = QPushButton("Depurar")
+        self.purge_button.setProperty("actionRole", "purge")
+        self.purge_button.setIcon(_operation_icon("purge", "#FFFFFF"))
         self.purge_button.clicked.connect(self._open_purge)
-        self.owner_button = QPushButton("♙  Cambiar dueño")
+        self.owner_button = QPushButton("Cambiar dueño")
+        self.owner_button.setProperty("actionRole", "owner")
+        self.owner_button.setIcon(_operation_icon("owner", "#FFFFFF"))
         self.owner_button.clicked.connect(self._open_owner)
         self.action_buttons = [
             self.stats_button,
@@ -758,6 +836,7 @@ class MainWindow(QMainWindow):
             self.owner_button,
         ]
         for button in self.action_buttons:
+            button.setIconSize(QSize(18, 18))
             button.setEnabled(False)
             actions.addWidget(button)
 
@@ -1038,6 +1117,9 @@ class MainWindow(QMainWindow):
         queue_header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         queue_header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
         queue_header.setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
+        self.queue_table.setSortingEnabled(True)
+        queue_header.setSortIndicatorShown(True)
+        queue_header.setSectionsClickable(True)
         self.queue_table.itemSelectionChanged.connect(self._queue_selection_changed)
         layout.addWidget(self.queue_table, 1)
 
@@ -1060,46 +1142,34 @@ class MainWindow(QMainWindow):
         page = QWidget()
         page.setObjectName("Page")
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(28, 22, 28, 18)
-        eyebrow = QLabel("KEEPER  /  EVIDENCE STREAM")
-        eyebrow.setObjectName("TopEyebrow")
-        layout.addWidget(eyebrow)
-        title = QLabel("Actividad e historial")
+        layout.setContentsMargins(14, 7, 14, 8)
+        layout.setSpacing(5)
+        history_header_row = QHBoxLayout()
+        title = QLabel("Historial")
         title.setObjectName("PageTitle")
-        layout.addWidget(title)
-        subtitle = QLabel("Cada tabla genera un trabajo auditable con sus pasos y errores.")
-        subtitle.setObjectName("PageSubtitle")
-        layout.addWidget(subtitle)
-        trace = QFrame()
-        trace.setObjectName("ActivityDeck")
-        trace_layout = QHBoxLayout(trace)
-        trace_layout.setContentsMargins(18, 13, 18, 13)
-        trace_mark = QLabel("LIVE / JOURNAL")
-        trace_mark.setObjectName("ActivityMark")
-        trace_copy = QLabel(
-            "La bitácora conserva operación, tabla, resultado, SQL emitido y error técnico."
-        )
-        trace_copy.setObjectName("ActivityCopy")
-        trace_hint = QLabel("DOBLE CLIC  →  EXPANDIR LOG")
-        trace_hint.setObjectName("ActivityHint")
+        title.setStyleSheet("font-size:18px;")
+        trace_hint = QLabel("Doble clic en una fila para expandir su log")
+        trace_hint.setObjectName("PageSubtitle")
         self.recovery_count_label = QLabel("0 POR RECUPERAR")
         self.recovery_count_label.setObjectName("RecoveryCount")
         self.recovery_button = QPushButton("↺  Recuperar ahora")
         self.recovery_button.setProperty("recovery", True)
         self.recovery_button.clicked.connect(lambda: self._start_recovery(False))
-        trace_layout.addWidget(trace_mark)
-        trace_layout.addSpacing(12)
-        trace_layout.addWidget(trace_copy, 1)
-        trace_layout.addWidget(trace_hint)
-        trace_layout.addWidget(self.recovery_count_label)
-        trace_layout.addWidget(self.recovery_button)
-        layout.addWidget(trace)
+        history_header_row.addWidget(title)
+        history_header_row.addSpacing(10)
+        history_header_row.addWidget(trace_hint)
+        history_header_row.addStretch(1)
+        history_header_row.addWidget(self.recovery_count_label)
+        history_header_row.addWidget(self.recovery_button)
+        layout.addLayout(history_header_row)
 
         filters = QFrame()
         filters.setObjectName("HistoryFilters")
         filter_layout = QVBoxLayout(filters)
-        filter_layout.setContentsMargins(12, 10, 12, 10)
+        filter_layout.setContentsMargins(8, 5, 8, 5)
+        filter_layout.setSpacing(4)
         first_row = QHBoxLayout()
+        first_row.setSpacing(5)
         self.history_filter_user = KeeperComboBox()
         self.history_filter_user.addItem("Todos los usuarios", "")
         self.history_filter_equipment = KeeperComboBox()
@@ -1125,6 +1195,7 @@ class MainWindow(QMainWindow):
             first_row.addWidget(widget, 1)
         filter_layout.addLayout(first_row)
         second_row = QHBoxLayout()
+        second_row.setSpacing(5)
         self.history_filter_table = QLineEdit()
         self.history_filter_table.setPlaceholderText("Tabla contiene…")
         self.history_date_from = QLineEdit()
@@ -1191,6 +1262,10 @@ class MainWindow(QMainWindow):
         history_header.setSectionResizeMode(7, QHeaderView.ResizeMode.Fixed)
         self.history_table.setColumnWidth(7, 92)
         history_header.setSectionResizeMode(9, QHeaderView.ResizeMode.Stretch)
+        self.history_table.setSortingEnabled(True)
+        history_header.setSortIndicatorShown(True)
+        history_header.setSectionsClickable(True)
+        self.history_table.sortItems(1, Qt.SortOrder.DescendingOrder)
         layout.addWidget(self.history_table, 1)
 
         self.history_detail_frame = QFrame()
@@ -1278,6 +1353,9 @@ class MainWindow(QMainWindow):
             reminder_header.setSectionResizeMode(
                 column, QHeaderView.ResizeMode.ResizeToContents
             )
+        self.reminder_table.setSortingEnabled(True)
+        reminder_header.setSortIndicatorShown(True)
+        reminder_header.setSectionsClickable(True)
         layout.addWidget(self.reminder_table, 1)
         return page
 
@@ -1290,9 +1368,9 @@ class MainWindow(QMainWindow):
 
         title_row = QHBoxLayout()
         titles = QVBoxLayout()
-        eyebrow = QLabel("KEEPER  /  AVISOS")
+        eyebrow = QLabel("KEEPER  /  RECORDATORIOS")
         eyebrow.setObjectName("TopEyebrow")
-        title = QLabel("Avisos y recordatorios")
+        title = QLabel("Recordatorios")
         title.setObjectName("PageTitle")
         self.reminder_policy_label = QLabel()
         self.reminder_policy_label.setObjectName("PageSubtitle")
@@ -1301,8 +1379,8 @@ class MainWindow(QMainWindow):
         titles.addWidget(self.reminder_policy_label)
         title_row.addLayout(titles)
         title_row.addStretch(1)
-        configure = QPushButton("Configurar avisos")
-        configure.clicked.connect(self.open_settings)
+        configure = QPushButton("Configurar recordatorios")
+        configure.clicked.connect(self.open_reminder_settings)
         title_row.addWidget(configure)
         layout.addLayout(title_row)
 
@@ -1339,7 +1417,7 @@ class MainWindow(QMainWindow):
         watch_title = QLabel("PROGRAMACIÓN ACTIVA")
         watch_title.setObjectName("ActivityMark")
         watch_copy = QLabel(
-            "Avisos por umbral y recordatorios opcionales por día, fecha o semana."
+            "Alertas por umbral y recordatorios opcionales por día, fecha o semana."
         )
         watch_copy.setObjectName("ActivityCopy")
         watch_copy.setWordWrap(True)
@@ -1372,6 +1450,9 @@ class MainWindow(QMainWindow):
         schedule_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         schedule_header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         schedule_header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.reminder_schedule_table.setSortingEnabled(True)
+        schedule_header.setSortIndicatorShown(True)
+        schedule_header.setSectionsClickable(True)
         layout.addWidget(self.reminder_schedule_table, 1)
         return page
 
@@ -1442,11 +1523,21 @@ class MainWindow(QMainWindow):
         self._terminal_filter_timer.timeout.connect(self._render_terminal)
         self.terminal_search.textChanged.connect(self._terminal_search_changed)
         header_layout.addWidget(self.terminal_search)
-        self.terminal_show_sql = QCheckBox("SQL")
+        self.terminal_show_sql = QPushButton("SQL")
+        self.terminal_show_sql.setCheckable(True)
+        self.terminal_show_sql.setProperty("terminalOption", True)
+        self.terminal_show_sql.setFixedHeight(27)
+        self.terminal_show_sql.setToolTip("Mostrar u ocultar las sentencias SQL")
         self.terminal_show_sql.setChecked(False)
         self.terminal_show_sql.toggled.connect(self._render_terminal)
         header_layout.addWidget(self.terminal_show_sql)
-        self.terminal_show_details = QCheckBox("Detalles")
+        self.terminal_show_details = QPushButton("Detalles")
+        self.terminal_show_details.setCheckable(True)
+        self.terminal_show_details.setProperty("terminalOption", True)
+        self.terminal_show_details.setFixedHeight(27)
+        self.terminal_show_details.setToolTip(
+            "Mostrar u ocultar los detalles técnicos de cada evento"
+        )
         self.terminal_show_details.toggled.connect(self._render_terminal)
         header_layout.addWidget(self.terminal_show_details)
         header_layout.addStretch(1)
@@ -1758,6 +1849,7 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _set_selection_checked(item: QTableWidgetItem, checked: bool) -> None:
         item.setData(Qt.ItemDataRole.UserRole, bool(checked))
+        item.setData(_SORT_ROLE, 1 if checked else 0)
         item.setText("☑" if checked else "☐")
         font = item.font()
         font.setPointSize(17)
@@ -1779,11 +1871,15 @@ class MainWindow(QMainWindow):
             if self._is_selection_checked(self.table.item(row, 0))
         }
         self._entries_by_name = {entry.table_name: entry for entry in entries}
+        sort_column = self.table.horizontalHeader().sortIndicatorSection()
+        sort_order = self.table.horizontalHeader().sortIndicatorOrder()
+        sorting_enabled = self.table.isSortingEnabled()
         self.table.blockSignals(True)
         self.table.setUpdatesEnabled(False)
+        self.table.setSortingEnabled(False)
         self.table.setRowCount(len(entries))
         for row, entry in enumerate(entries):
-            check = QTableWidgetItem()
+            check = SortableTableItem("", 0)
             check.setFlags(
                 Qt.ItemFlag.ItemIsEnabled
                 | Qt.ItemFlag.ItemIsSelectable
@@ -1803,12 +1899,34 @@ class MainWindow(QMainWindow):
                 "●  {}".format(risk.label),
                 self._local_state_label(entry.local_state),
             )
-            for column, value in enumerate(values, start=1):
-                item = QTableWidgetItem(value)
+            sort_values = (
+                entry.table_name.casefold(),
+                entry.owner.casefold(),
+                int(entry.age_days),
+                float(entry.size_gb),
+                1 if entry.is_partitioned else 0,
+                1 if entry.stats_state == "current" else 0,
+                {
+                    "healthy": 0,
+                    "soon": 1,
+                    "recreate": 2,
+                    "critical": 3,
+                }.get(risk.key, 0),
+                {None: 0, "pending_confirmation": 1, "conflict": 2}.get(
+                    entry.local_state, 0
+                ),
+            )
+            for column, (value, sort_value) in enumerate(
+                zip(values, sort_values), start=1
+            ):
+                item = SortableTableItem(value, sort_value)
                 if column in {2, 3, 4, 5, 6, 7, 8}:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 self.table.setItem(row, column, item)
             self._color_row(row, risk.key, entry.local_state)
+        self.table.setSortingEnabled(sorting_enabled)
+        if sorting_enabled and sort_column >= 0:
+            self.table.sortItems(sort_column, sort_order)
         self.table.blockSignals(False)
         self.table.setUpdatesEnabled(True)
         active_row = next(
@@ -1887,6 +2005,8 @@ class MainWindow(QMainWindow):
         )
 
     def _row_clicked(self, row: int, column: int) -> None:
+        if column != 0:
+            return
         item = self.table.item(row, 0)
         self.table.blockSignals(True)
         self._set_selection_checked(
@@ -2157,6 +2277,7 @@ class MainWindow(QMainWindow):
                 "Las tablas seleccionadas ya tienen un trabajo pendiente o en ejecución.",
             )
             return
+        self._progress_batch_id = queued.items[0].batch_id
         self._append_terminal(
             "INFO",
             "Cola",
@@ -2354,6 +2475,7 @@ class MainWindow(QMainWindow):
         selected = self._selected_queue_ids()
         result = self.operation_queue.retry_failed(selected or None)
         if result.items:
+            self._progress_batch_id = result.items[0].batch_id
             self._append_terminal(
                 "INFO",
                 "Cola",
@@ -2393,8 +2515,20 @@ class MainWindow(QMainWindow):
             "failed": "#D34F45",
             "canceled": "#718096",
         }
+        status_order = {
+            "running": 0,
+            "canceling": 1,
+            "pending": 2,
+            "failed": 3,
+            "succeeded": 4,
+            "canceled": 5,
+        }
+        sort_column = self.queue_table.horizontalHeader().sortIndicatorSection()
+        sort_order = self.queue_table.horizontalHeader().sortIndicatorOrder()
+        sorting_enabled = self.queue_table.isSortingEnabled()
         self.queue_table.blockSignals(True)
         self.queue_table.setUpdatesEnabled(False)
+        self.queue_table.setSortingEnabled(False)
         self.queue_table.setRowCount(len(items))
         for row, item in enumerate(items):
             values = (
@@ -2409,8 +2543,18 @@ class MainWindow(QMainWindow):
                 str(item.attempt),
                 item.error,
             )
-            for column, value in enumerate(values):
-                cell = QTableWidgetItem(value)
+            sort_values = (
+                item.queue_id.casefold(),
+                operation_labels.get(item.operation, item.operation).casefold(),
+                item.entry.table_name.casefold(),
+                status_order.get(item.status, 99),
+                item.stage_label.casefold(),
+                int(item.progress_percent),
+                int(item.attempt),
+                item.error.casefold(),
+            )
+            for column, (value, sort_value) in enumerate(zip(values, sort_values)):
+                cell = SortableTableItem(value, sort_value)
                 if column == 0:
                     cell.setData(Qt.ItemDataRole.UserRole, item.queue_id)
                 if column in {0, 1, 3, 5, 6}:
@@ -2420,7 +2564,12 @@ class MainWindow(QMainWindow):
                         QBrush(QColor(status_colors.get(item.status, "#475569")))
                     )
                 self.queue_table.setItem(row, column, cell)
-            if item.queue_id in selected_ids:
+        self.queue_table.setSortingEnabled(sorting_enabled)
+        if sorting_enabled and sort_column >= 0:
+            self.queue_table.sortItems(sort_column, sort_order)
+        for row in range(self.queue_table.rowCount()):
+            marker = self.queue_table.item(row, 0)
+            if marker and marker.data(Qt.ItemDataRole.UserRole) in selected_ids:
                 self.queue_table.selectRow(row)
         self.queue_table.setUpdatesEnabled(True)
         self.queue_table.blockSignals(False)
@@ -2495,9 +2644,30 @@ class MainWindow(QMainWindow):
     def _update_queue_progress(self) -> None:
         if not hasattr(self, "batch_progress"):
             return
-        items = [
+        session_items = [
             item for item in self.operation_queue.snapshot() if item.status != "canceled"
         ]
+        if self._progress_batch_id:
+            items = [
+                item
+                for item in session_items
+                if item.batch_id == self._progress_batch_id
+            ]
+        else:
+            live = [
+                item
+                for item in session_items
+                if item.status in {"pending", "running", "canceling"}
+            ]
+            if live:
+                self._progress_batch_id = live[-1].batch_id
+                items = [
+                    item
+                    for item in session_items
+                    if item.batch_id == self._progress_batch_id
+                ]
+            else:
+                items = []
         completed = sum(
             1 for item in items if item.status in {"succeeded", "failed"}
         )
@@ -2533,10 +2703,20 @@ class MainWindow(QMainWindow):
         # A selected queue row owns the timeline while the queue page is open.
         # Otherwise the latest live operation wins, including catalog sync and
         # recovery jobs that do not belong to the normal queue.
-        focused = self._focused_queue_item(items, running)
+        selected_queue_ids = self._selected_queue_ids()
         explicit_queue_focus = bool(
-            self.pages.currentIndex() == 1 and self._selected_queue_ids()
+            self.pages.currentIndex() == 1 and selected_queue_ids
         )
+        # The counters always describe the active batch. On the Queue page,
+        # however, the user may inspect any historical row without changing
+        # that denominator or losing its timeline.
+        focus_items = session_items if explicit_queue_focus else items
+        focus_running = [
+            item
+            for item in focus_items
+            if item.status in {"running", "canceling"}
+        ]
+        focused = self._focused_queue_item(focus_items, focus_running)
         if self._busy and self._active_operation and not explicit_queue_focus:
             if self.execution_timeline.operation != self._active_operation:
                 self.execution_timeline.set_operation(self._active_operation)
@@ -3103,6 +3283,20 @@ class MainWindow(QMainWindow):
             del self._terminal_records[: len(self._terminal_records) - 3000]
         if self._terminal_record_matches(record):
             self.terminal.append(self._terminal_record_html(record))
+            if self._busy or self._queue_workers:
+                self._pin_terminal_to_latest()
+                QTimer.singleShot(0, self._pin_terminal_to_latest)
+
+    def _pin_terminal_to_latest(self) -> None:
+        """Keep live output anchored to the newest event during execution."""
+        if not hasattr(self, "terminal"):
+            return
+        cursor = self.terminal.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        self.terminal.setTextCursor(cursor)
+        self.terminal.ensureCursorVisible()
+        scroll = self.terminal.verticalScrollBar()
+        scroll.setValue(scroll.maximum())
 
     def _terminal_record_matches(self, record: Dict[str, Any]) -> bool:
         requested_level = str(self.terminal_level_filter.currentData() or "")
@@ -3184,6 +3378,7 @@ class MainWindow(QMainWindow):
         ]
         for record in records[-1200:]:
             self.terminal.append(self._terminal_record_html(record))
+        self._pin_terminal_to_latest()
 
     def _terminal_search_changed(self, text: str) -> None:
         if (
@@ -3314,12 +3509,24 @@ class MainWindow(QMainWindow):
             self.recovery_button.setEnabled(False)
         self._visible_history_jobs = jobs
         self._history_job_ids = [job["id"] for job in jobs]
+        sort_column = self.history_table.horizontalHeader().sortIndicatorSection()
+        sort_order = self.history_table.horizontalHeader().sortIndicatorOrder()
+        sorting_enabled = self.history_table.isSortingEnabled()
+        self.history_table.setSortingEnabled(False)
         self.history_table.setRowCount(len(jobs))
         labels = {
             "recreate": "Recreación",
             "purge": "Depuración",
             "compute_stats": "Compute stats",
             "change_owner": "Cambio de dueño",
+        }
+        status_order = {
+            "running": 0,
+            "recovery_required": 1,
+            "interrupted": 2,
+            "failed": 3,
+            "rolled_back": 4,
+            "succeeded": 5,
         }
         for row, job in enumerate(jobs):
             values = (
@@ -3341,16 +3548,37 @@ class MainWindow(QMainWindow):
                 self._short_datetime(job["finished_at"] or ""),
                 job["error"] or "",
             )
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(value)
+            sort_values = (
+                job["id"].casefold(),
+                str(job["created_at"] or ""),
+                str(job.get("actor_user") or "").casefold(),
+                str(job.get("computer_name") or "").casefold(),
+                labels.get(job["operation"], job["operation"]).casefold(),
+                str(job["table_name"] or "").casefold(),
+                status_order.get(job["status"], 99),
+                float(job.get("duration_seconds") or 0.0),
+                str(job["finished_at"] or ""),
+                str(job["error"] or "").casefold(),
+            )
+            for column, (value, sort_value) in enumerate(zip(values, sort_values)):
+                item = SortableTableItem(value, sort_value)
                 if column == 0:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    item.setData(Qt.ItemDataRole.UserRole, job["id"])
                 self.history_table.setItem(row, column, item)
+        self.history_table.setSortingEnabled(sorting_enabled)
+        if sorting_enabled and sort_column >= 0:
+            self.history_table.sortItems(sort_column, sort_order)
         if self._history_detail_job_id not in self._history_job_ids:
             self._close_history_detail()
         elif self.history_detail_frame.isVisible():
-            marker = self.history_table.item(
-                self._history_job_ids.index(self._history_detail_job_id), 0
+            marker = next(
+                (
+                    self.history_table.item(row, 0)
+                    for row in range(self.history_table.rowCount())
+                    if self._history_job_id_at(row) == self._history_detail_job_id
+                ),
+                None,
             )
             if marker:
                 marker.setText("▾")
@@ -3459,16 +3687,23 @@ class MainWindow(QMainWindow):
         self._history_detail_job_id = ""
         self.history_detail_frame.hide()
         self.history_detail_button.setText("▾  Ver detalle y log")
-        if previous in getattr(self, "_history_job_ids", []):
-            row = self._history_job_ids.index(previous)
-            marker = self.history_table.item(row, 0)
-            if marker:
-                marker.setText("▸")
+        for row in range(self.history_table.rowCount()):
+            if self._history_job_id_at(row) == previous:
+                marker = self.history_table.item(row, 0)
+                if marker:
+                    marker.setText("▸")
+                break
+
+    def _history_job_id_at(self, row: int) -> str:
+        if row < 0 or row >= self.history_table.rowCount():
+            return ""
+        marker = self.history_table.item(row, 0)
+        return str(marker.data(Qt.ItemDataRole.UserRole) or "") if marker else ""
 
     def _show_job_logs(self, row: int, column: int) -> None:
-        if row < 0 or row >= len(getattr(self, "_history_job_ids", [])):
+        job_id = self._history_job_id_at(row)
+        if not job_id:
             return
-        job_id = self._history_job_ids[row]
         if self._history_detail_job_id == job_id and self.history_detail_frame.isVisible():
             self._close_history_detail()
             return
@@ -3568,6 +3803,14 @@ class MainWindow(QMainWindow):
                 len(settings.rules), self._active_owner, policy_state
             )
         )
+        schedule_column = (
+            self.reminder_schedule_table.horizontalHeader().sortIndicatorSection()
+        )
+        schedule_order = (
+            self.reminder_schedule_table.horizontalHeader().sortIndicatorOrder()
+        )
+        schedule_sorting = self.reminder_schedule_table.isSortingEnabled()
+        self.reminder_schedule_table.setSortingEnabled(False)
         self.reminder_schedule_table.setRowCount(len(settings.rules))
         for row, rule in enumerate(settings.rules):
             trigger, schedule, threshold = reminder_rule_display(
@@ -3580,10 +3823,18 @@ class MainWindow(QMainWindow):
                 reminder_rule_status(rule, settings.enabled),
             )
             for column, value in enumerate(values):
-                item = QTableWidgetItem(value)
+                item = SortableTableItem(value)
                 if column != 1:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 self.reminder_schedule_table.setItem(row, column, item)
+        self.reminder_schedule_table.setSortingEnabled(schedule_sorting)
+        if schedule_sorting and schedule_column >= 0:
+            self.reminder_schedule_table.sortItems(schedule_column, schedule_order)
+
+        risk_column = self.reminder_table.horizontalHeader().sortIndicatorSection()
+        risk_order = self.reminder_table.horizontalHeader().sortIndicatorOrder()
+        risk_sorting = self.reminder_table.isSortingEnabled()
+        self.reminder_table.setSortingEnabled(False)
         self.reminder_table.setRowCount(len(risks))
         for row, risk in enumerate(risks):
             values = (
@@ -3593,11 +3844,21 @@ class MainWindow(QMainWindow):
                 "{:.2f} GB".format(risk.entry.size_gb),
                 risk.label,
             )
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(value)
+            sort_values = (
+                risk.entry.table_name.casefold(),
+                risk.entry.owner.casefold(),
+                int(risk.entry.age_days),
+                float(risk.entry.size_gb),
+                {"soon": 1, "recreate": 2, "critical": 3}.get(risk.key, 0),
+            )
+            for column, (value, sort_value) in enumerate(zip(values, sort_values)):
+                item = SortableTableItem(value, sort_value)
                 if column >= 2:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 self.reminder_table.setItem(row, column, item)
+        self.reminder_table.setSortingEnabled(risk_sorting)
+        if risk_sorting and risk_column >= 0:
+            self.reminder_table.sortItems(risk_column, risk_order)
 
     def _show_actionable_reminder(self, notifications) -> None:
         rule_ids = []
@@ -3813,11 +4074,18 @@ class MainWindow(QMainWindow):
             self.last_refresh_label.setText("Sin snapshot local")
 
     def open_settings(self) -> None:
+        self._open_settings_dialog(reminders_only=False)
+
+    def open_reminder_settings(self) -> None:
+        self._open_settings_dialog(reminders_only=True)
+
+    def _open_settings_dialog(self, reminders_only: bool) -> None:
         dialog = SettingsDialog(
             self.runtime.settings,
             available_dsns=self.runtime.impala_dsns,
             catalog_test_callback=self.runtime.test_catalog_source,
             catalog_owner=self._active_owner,
+            reminders_only=reminders_only,
             parent=self,
         )
         if dialog.exec() != QDialog.DialogCode.Accepted:

@@ -134,9 +134,8 @@ muestra desde la aplicacion y conserva la versión y fecha indicadas al compilar
 - actualizaciones automáticas del catálogo a las 10:00 y 15:00 de forma predeterminada, con
   horarios editables por el usuario y reintento cuando la carga central todavía no está lista;
 - ventana de riesgo configurable y tarjetas de volumen total y volumen seleccionado;
-- temas persistentes **Oscuro operativo** y **Claro ejecutivo**, seleccionables desde
-  Configuración > General; ambos fijan colores propios para no depender del tema administrado
-  de Windows y conservan la terminal oscura de alto contraste;
+- lenguaje visual único de Keeper: superficie operativa clara con navegación, inspector y
+  terminal oscuros de alto contraste, independiente del tema administrado de Windows;
 - splash y bandeja del sistema con accesos a los recordatorios activos.
 
 ## Validacion minima

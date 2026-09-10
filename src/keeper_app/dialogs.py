@@ -36,6 +36,26 @@ from .theme import KeeperComboBox
 from .workers import FunctionWorker
 
 
+_SORT_ROLE = int(Qt.ItemDataRole.UserRole) + 1
+
+
+class _SortableTableItem(QTableWidgetItem):
+    def __init__(self, text: object = "", sort_value: object = None) -> None:
+        super().__init__(str(text))
+        self.setData(
+            _SORT_ROLE,
+            str(text).casefold() if sort_value is None else sort_value,
+        )
+
+    def __lt__(self, other: QTableWidgetItem) -> bool:
+        left = self.data(_SORT_ROLE)
+        right = other.data(_SORT_ROLE)
+        try:
+            return left < right
+        except TypeError:
+            return str(left).casefold() < str(right).casefold()
+
+
 WEEK_LABELS = {
     "first": "Primera semana",
     "penultimate": "Penúltima semana",
@@ -285,11 +305,14 @@ class SettingsDialog(QDialog):
             Callable[[ImpalaSettings, str], Dict[str, object]]
         ] = None,
         catalog_owner: str = "",
+        reminders_only: bool = False,
         parent=None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Configuración de Keeper")
-        self.resize(760, 640)
+        self.setWindowTitle(
+            "Recordatorios de Keeper" if reminders_only else "Configuración de Keeper"
+        )
+        self.resize(760, 570 if reminders_only else 640)
         self._settings = deepcopy(settings)
         self._catalog_test_callback = catalog_test_callback
         self._catalog_owner = catalog_owner.strip() or settings.default_owner
@@ -303,8 +326,8 @@ class SettingsDialog(QDialog):
         self._risk_window_start_day = settings.risk_window_start_day
         self._reminder_rules = deepcopy(settings.reminders.rules)
         root = QVBoxLayout(self)
-        tabs = QTabWidget()
-        root.addWidget(tabs)
+        self.tabs = QTabWidget()
+        root.addWidget(self.tabs)
 
         general = QWidget()
         form = QFormLayout(general)
@@ -367,7 +390,7 @@ class SettingsDialog(QDialog):
         form.addRow("", self.tray)
         form.addRow("", self.automatic_recovery)
         form.addRow("", self.automatic_backup_cleanup)
-        tabs.addTab(general, "General")
+        self.tabs.addTab(general, "General")
 
         impala = QWidget()
         impala_form = QFormLayout(impala)
@@ -419,7 +442,7 @@ class SettingsDialog(QDialog):
         impala_form.addRow(warning)
         self.dsn.currentTextChanged.connect(self._invalidate_catalog_test)
         self.source_table.textChanged.connect(self._invalidate_catalog_test)
-        tabs.addTab(impala, "Impala")
+        self.tabs.addTab(impala, "Impala")
 
         reminders = QWidget()
         reminders_layout = QVBoxLayout(reminders)
@@ -460,6 +483,9 @@ class SettingsDialog(QDialog):
         rules_header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         rules_header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         self.reminder_rules.doubleClicked.connect(self._edit_reminder)
+        self.reminder_rules.setSortingEnabled(True)
+        rules_header.setSortIndicatorShown(True)
+        rules_header.setSectionsClickable(True)
         reminders_layout.addWidget(self.reminder_rules, 1)
         rule_actions = QHBoxLayout()
         add_rule = QPushButton("＋ Añadir")
@@ -474,7 +500,12 @@ class SettingsDialog(QDialog):
         rule_actions.addStretch(1)
         reminders_layout.addLayout(rule_actions)
         self._render_reminders()
-        tabs.addTab(reminders, "Recordatorios")
+        self.tabs.addTab(reminders, "Recordatorios")
+        if reminders_only:
+            self.tabs.setCurrentWidget(reminders)
+            self.tabs.setTabVisible(0, False)
+            self.tabs.setTabVisible(1, False)
+            self.tabs.tabBar().hide()
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save
@@ -489,6 +520,16 @@ class SettingsDialog(QDialog):
         return self._settings
 
     def _render_reminders(self, *_args) -> None:
+        selected_rule_id = ""
+        selected = self.reminder_rules.item(self.reminder_rules.currentRow(), 0)
+        if selected:
+            selected_rule_id = str(
+                selected.data(Qt.ItemDataRole.UserRole) or ""
+            )
+        sort_column = self.reminder_rules.horizontalHeader().sortIndicatorSection()
+        sort_order = self.reminder_rules.horizontalHeader().sortIndicatorOrder()
+        sorting_enabled = self.reminder_rules.isSortingEnabled()
+        self.reminder_rules.setSortingEnabled(False)
         self.reminder_rules.setRowCount(len(self._reminder_rules))
         for row, rule in enumerate(self._reminder_rules):
             trigger, schedule, threshold = reminder_rule_display(
@@ -503,10 +544,36 @@ class SettingsDialog(QDialog):
                 ),
             )
             for column, value in enumerate(values):
-                item = QTableWidgetItem(value)
+                item = _SortableTableItem(value)
+                if column == 0:
+                    item.setData(Qt.ItemDataRole.UserRole, rule.rule_id)
                 if column != 1:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 self.reminder_rules.setItem(row, column, item)
+        self.reminder_rules.setSortingEnabled(sorting_enabled)
+        if sorting_enabled and sort_column >= 0:
+            self.reminder_rules.sortItems(sort_column, sort_order)
+        if selected_rule_id:
+            self._select_reminder_rule(selected_rule_id)
+
+    def _selected_reminder_index(self) -> int:
+        item = self.reminder_rules.item(self.reminder_rules.currentRow(), 0)
+        rule_id = str(item.data(Qt.ItemDataRole.UserRole) or "") if item else ""
+        return next(
+            (
+                index
+                for index, rule in enumerate(self._reminder_rules)
+                if rule.rule_id == rule_id
+            ),
+            -1,
+        )
+
+    def _select_reminder_rule(self, rule_id: str) -> None:
+        for row in range(self.reminder_rules.rowCount()):
+            item = self.reminder_rules.item(row, 0)
+            if item and item.data(Qt.ItemDataRole.UserRole) == rule_id:
+                self.reminder_rules.selectRow(row)
+                return
 
     def _add_reminder(self) -> None:
         dialog = ReminderRuleDialog(
@@ -518,8 +585,8 @@ class SettingsDialog(QDialog):
             self._render_reminders()
 
     def _edit_reminder(self, *_args) -> None:
-        row = self.reminder_rules.currentRow()
-        if row < 0 or row >= len(self._reminder_rules):
+        row = self._selected_reminder_index()
+        if row < 0:
             return
         dialog = ReminderRuleDialog(
             self._reminder_rules[row],
@@ -528,12 +595,13 @@ class SettingsDialog(QDialog):
         )
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self._reminder_rules[row] = dialog.rule()
+            selected_rule_id = self._reminder_rules[row].rule_id
             self._render_reminders()
-            self.reminder_rules.selectRow(row)
+            self._select_reminder_rule(selected_rule_id)
 
     def _delete_reminder(self) -> None:
-        row = self.reminder_rules.currentRow()
-        if row < 0 or row >= len(self._reminder_rules):
+        row = self._selected_reminder_index()
+        if row < 0:
             return
         if len(self._reminder_rules) == 1:
             QMessageBox.warning(
@@ -758,6 +826,9 @@ class RecreateDialog(QDialog):
         preview_header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         preview_header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         preview_header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.preview.setSortingEnabled(True)
+        preview_header.setSortIndicatorShown(True)
+        preview_header.setSectionsClickable(True)
         layout.addWidget(self.preview)
         form = QFormLayout()
         self.quality = KeeperComboBox()
@@ -853,6 +924,11 @@ class RecreateDialog(QDialog):
             reverse=True,
         )[: self._max_parallel_recreations]
         peak_size = sum(peak_sizes)
+        sort_column = self.preview.horizontalHeader().sortIndicatorSection()
+        sort_order = self.preview.horizontalHeader().sortIndicatorOrder()
+        sorting_enabled = self.preview.isSortingEnabled()
+        self.preview.setSortingEnabled(False)
+        self.preview.setRowCount(len(self._entries))
         for row, entry in enumerate(self._entries):
             if not entry.is_partitioned:
                 plan = "Completa"
@@ -870,12 +946,20 @@ class RecreateDialog(QDialog):
                 "Particionada" if entry.is_partitioned else "Sin particiones",
                 plan,
             )
-            for column, value in enumerate(values):
-                item = self.preview.item(row, column) or QTableWidgetItem()
-                item.setText(value)
+            sort_values = (
+                entry.table_name.casefold(),
+                float(entry.size_gb or 0.0),
+                1 if entry.is_partitioned else 0,
+                plan.casefold(),
+            )
+            for column, (value, sort_value) in enumerate(zip(values, sort_values)):
+                item = _SortableTableItem(value, sort_value)
                 if column > 0:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 self.preview.setItem(row, column, item)
+        self.preview.setSortingEnabled(sorting_enabled)
+        if sorting_enabled and sort_column >= 0:
+            self.preview.sortItems(sort_column, sort_order)
         self.preview_summary.setText(
             "Volumen origen: {:.2f} GB  ·  Pico temporal estimado: hasta {:.2f} GB  ·  "
             "Concurrencia de recreación: {}  ·  Calidad: {}.  "
