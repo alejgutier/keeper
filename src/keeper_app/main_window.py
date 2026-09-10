@@ -141,6 +141,17 @@ def _navigation_icon(kind: str, size: int = 22) -> QIcon:
             ((17.0, 11.0), (19.5, 11.0)),
         ):
             painter.drawLine(QPointF(*start), QPointF(*end))
+    elif kind in {"collapse", "expand"}:
+        direction = -1.0 if kind == "collapse" else 1.0
+        center = 11.0
+        for offset in (-2.3, 2.3):
+            x = center + offset
+            painter.drawLine(
+                QPointF(x - 3.0 * direction, 6.0), QPointF(x + 1.0 * direction, 11.0)
+            )
+            painter.drawLine(
+                QPointF(x + 1.0 * direction, 11.0), QPointF(x - 3.0 * direction, 16.0)
+            )
 
     painter.end()
     return QIcon(pixmap)
@@ -192,6 +203,7 @@ def _operation_icon(kind: str, color: str = "#173242", size: int = 20) -> QIcon:
 
 
 _SORT_ROLE = int(Qt.ItemDataRole.UserRole) + 1
+_TABLE_NAME_ROLE = int(Qt.ItemDataRole.UserRole) + 2
 
 
 class SortableTableItem(QTableWidgetItem):
@@ -470,12 +482,12 @@ class MainWindow(QMainWindow):
         "",
         "Tabla",
         "Dueño",
-        "Antigüedad",
+        "Edad",
         "Tamaño",
-        "Particiones",
-        "Estadísticas",
+        "Part.",
+        "Stats",
         "Riesgo",
-        "Estado local",
+        "Estado",
     )
 
     def __init__(self, runtime: KeeperRuntime) -> None:
@@ -497,6 +509,8 @@ class MainWindow(QMainWindow):
         self._last_cleanup_attempt_at: Optional[datetime] = None
         self._entries_by_name: Dict[str, CatalogEntry] = {}
         self._nav_buttons: List[QPushButton] = []
+        self._sidebar_collapsed = False
+        self._sidebar_expanded_widgets: List[QWidget] = []
         self.operation_queue = OperationQueue()
         self._progress_batch_id = ""
         self._queue_workers: Dict[str, FunctionWorker] = {}
@@ -570,6 +584,10 @@ class MainWindow(QMainWindow):
         terminal_restore.setShortcut("Esc")
         terminal_restore.triggered.connect(self._restore_terminal_workspace)
         self.addAction(terminal_restore)
+        sidebar_toggle = QAction("Contraer o expandir navegación", self)
+        sidebar_toggle.setShortcut("Ctrl+B")
+        sidebar_toggle.triggered.connect(self._toggle_sidebar)
+        self.addAction(sidebar_toggle)
         self._build_execution_footer()
         self.statusBar().showMessage("Keeper listo")
 
@@ -580,26 +598,41 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(12, 15, 12, 11)
         layout.setSpacing(6)
+        self._sidebar_layout = layout
         brand_row = QHBoxLayout()
-        icon = QLabel("K/")
-        icon.setObjectName("BrandMark")
-        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        icon.setFixedSize(38, 38)
-        brand_text = QVBoxLayout()
+        brand_row.setSpacing(5)
+        self.sidebar_brand_mark = QLabel("K/")
+        self.sidebar_brand_mark.setObjectName("BrandMark")
+        self.sidebar_brand_mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.sidebar_brand_mark.setFixedSize(38, 38)
+        brand_text_host = QWidget()
+        brand_text = QVBoxLayout(brand_text_host)
+        brand_text.setContentsMargins(0, 0, 0, 0)
+        brand_text.setSpacing(0)
         brand = QLabel("Keeper")
         brand.setObjectName("Brand")
         sub = QLabel("GOBIERNO DE TABLAS")
         sub.setObjectName("BrandSub")
         brand_text.addWidget(brand)
         brand_text.addWidget(sub)
-        brand_row.addWidget(icon)
-        brand_row.addLayout(brand_text)
+        brand_row.addWidget(self.sidebar_brand_mark)
+        brand_row.addWidget(brand_text_host, 1)
+        self.sidebar_toggle = QPushButton()
+        self.sidebar_toggle.setObjectName("SidebarToggle")
+        self.sidebar_toggle.setIcon(_navigation_icon("collapse", 18))
+        self.sidebar_toggle.setIconSize(QSize(18, 18))
+        self.sidebar_toggle.setFixedSize(25, 28)
+        self.sidebar_toggle.setToolTip("Contraer navegación (Ctrl+B)")
+        self.sidebar_toggle.clicked.connect(self._toggle_sidebar)
+        brand_row.addWidget(self.sidebar_toggle)
         layout.addLayout(brand_row)
         layout.addSpacing(13)
+        self._sidebar_expanded_widgets.append(brand_text_host)
 
         section = QLabel("NAVEGACIÓN")
         section.setObjectName("SideSection")
         layout.addWidget(section)
+        self._sidebar_expanded_widgets.append(section)
         self._add_nav(layout, "Tablas", 0, "tables")
         self._add_nav(layout, "Cola", 1, "queue")
         self._add_nav(layout, "Historial", 2, "history")
@@ -610,9 +643,11 @@ class MainWindow(QMainWindow):
         context = QLabel("CONTEXTO IMPALA")
         context.setObjectName("SideSection")
         layout.addWidget(context)
+        self._sidebar_expanded_widgets.append(context)
         owner_label = QLabel("USUARIO")
         owner_label.setObjectName("SideControlLabel")
         layout.addWidget(owner_label)
+        self._sidebar_expanded_widgets.append(owner_label)
         self.owner_combo = KeeperComboBox()
         self.owner_combo.setObjectName("SideContextCombo")
         self.owner_combo.setEditable(False)
@@ -623,10 +658,12 @@ class MainWindow(QMainWindow):
         self.owner_combo.view().setMinimumWidth(245)
         self.owner_combo.activated.connect(self._owner_selected)
         layout.addWidget(self.owner_combo)
+        self._sidebar_expanded_widgets.append(self.owner_combo)
 
         dsn_label = QLabel("DSN ODBC")
         dsn_label.setObjectName("SideControlLabel")
         layout.addWidget(dsn_label)
+        self._sidebar_expanded_widgets.append(dsn_label)
         self.dsn_combo = KeeperComboBox()
         self.dsn_combo.setObjectName("SideContextCombo")
         self.dsn_combo.setToolTip(
@@ -636,6 +673,7 @@ class MainWindow(QMainWindow):
         self.dsn_combo.view().setMinimumWidth(245)
         self.dsn_combo.activated.connect(self._dsn_selected)
         layout.addWidget(self.dsn_combo)
+        self._sidebar_expanded_widgets.append(self.dsn_combo)
 
         self.refresh_button = QPushButton("Sincronizar")
         self.refresh_button.setProperty("sidePrimary", True)
@@ -650,10 +688,10 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.refresh_button)
         layout.addStretch(1)
 
-        status = QFrame()
-        status.setObjectName("SideStatus")
-        status.setMinimumHeight(88)
-        status_layout = QVBoxLayout(status)
+        self.sidebar_status = QFrame()
+        self.sidebar_status.setObjectName("SideStatus")
+        self.sidebar_status.setMinimumHeight(88)
+        status_layout = QVBoxLayout(self.sidebar_status)
         status_layout.setContentsMargins(11, 9, 11, 9)
         sync_label = QLabel("CONEXIÓN IMPALA")
         sync_label.setObjectName("SideSection")
@@ -666,22 +704,26 @@ class MainWindow(QMainWindow):
         self.last_refresh_label.setStyleSheet("color:#8F9DB2; font-size:11px;")
         self.last_refresh_label.setWordWrap(True)
         status_layout.addWidget(self.last_refresh_label)
-        layout.addWidget(status)
+        layout.addWidget(self.sidebar_status)
+        self._sidebar_expanded_widgets.append(self.sidebar_status)
 
-        settings = QPushButton("Configuración")
-        settings.setProperty("nav", True)
-        settings.setIcon(_navigation_icon("settings"))
-        settings.setIconSize(QSize(21, 21))
-        settings.clicked.connect(self.open_settings)
-        layout.addWidget(settings)
-        version = QLabel(
+        self.settings_button = QPushButton("Configuración")
+        self.settings_button.setProperty("nav", True)
+        self.settings_button.setProperty("expandedText", "Configuración")
+        self.settings_button.setIcon(_navigation_icon("settings"))
+        self.settings_button.setIconSize(QSize(21, 21))
+        self.settings_button.setToolTip("Configuración")
+        self.settings_button.clicked.connect(self.open_settings)
+        layout.addWidget(self.settings_button)
+        self.sidebar_version = QLabel(
             "KEEPER {}\nPROD. {}".format(APP_VERSION, PRODUCTION_DATE_DISPLAY)
         )
-        version.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        version.setObjectName("SideVersion")
-        version.setWordWrap(True)
-        version.setMinimumHeight(30)
-        layout.addWidget(version)
+        self.sidebar_version.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.sidebar_version.setObjectName("SideVersion")
+        self.sidebar_version.setWordWrap(True)
+        self.sidebar_version.setMinimumHeight(30)
+        layout.addWidget(self.sidebar_version)
+        self._sidebar_expanded_widgets.append(self.sidebar_version)
         return panel
 
     def _build_execution_footer(self) -> None:
@@ -705,11 +747,58 @@ class MainWindow(QMainWindow):
         button = QPushButton(text)
         button.setProperty("nav", True)
         button.setProperty("active", index == 0)
+        button.setProperty("expandedText", text)
         button.setIcon(_navigation_icon(icon_kind))
         button.setIconSize(QSize(21, 21))
+        button.setToolTip(text)
         button.clicked.connect(lambda checked=False, page=index: self._navigate(page))
         layout.addWidget(button)
         self._nav_buttons.append(button)
+
+    def _toggle_sidebar(self) -> None:
+        self._set_sidebar_collapsed(not self._sidebar_collapsed)
+
+    def _set_sidebar_collapsed(self, collapsed: bool) -> None:
+        self._sidebar_collapsed = bool(collapsed)
+        expanded = not self._sidebar_collapsed
+        self.sidebar.setFixedWidth(76 if self._sidebar_collapsed else 208)
+        self._sidebar_layout.setContentsMargins(
+            6 if self._sidebar_collapsed else 12,
+            15,
+            6 if self._sidebar_collapsed else 12,
+            11,
+        )
+        for widget in self._sidebar_expanded_widgets:
+            widget.setVisible(expanded)
+        self.sidebar_brand_mark.setFixedSize(
+            34 if self._sidebar_collapsed else 38,
+            34 if self._sidebar_collapsed else 38,
+        )
+
+        for button in [*self._nav_buttons, self.settings_button]:
+            label = str(button.property("expandedText") or "")
+            button.setText(label if expanded else "")
+            button.setProperty("compactNav", self._sidebar_collapsed)
+            button.style().unpolish(button)
+            button.style().polish(button)
+
+        self.refresh_button.setText("Sincronizar" if expanded else "")
+        self.refresh_button.setToolTip(
+            "Sincronizar ahora el catálogo de Impala para el usuario seleccionado"
+            if expanded
+            else "Sincronizar Impala · usuario {} · DSN {}".format(
+                self._active_owner,
+                self.runtime.settings.impala_dsn or "sin DSN",
+            )
+        )
+        self.sidebar_toggle.setIcon(
+            _navigation_icon("expand" if self._sidebar_collapsed else "collapse", 18)
+        )
+        self.sidebar_toggle.setToolTip(
+            "Expandir navegación (Ctrl+B)"
+            if self._sidebar_collapsed
+            else "Contraer navegación (Ctrl+B)"
+        )
 
     def _navigate(self, index: int) -> None:
         self.pages.setCurrentIndex(index)
@@ -793,12 +882,39 @@ class MainWindow(QMainWindow):
         self.table.setShowGrid(False)
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(40)
+        self.table.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         header_view = self.table.horizontalHeader()
-        header_view.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        header_view.resizeSection(0, 46)
+        header_view.setMinimumSectionSize(40)
+        compact_widths = {
+            0: 42,
+            2: 84,
+            3: 62,
+            4: 72,
+            5: 62,
+            6: 76,
+            7: 86,
+            8: 112,
+        }
+        for column, width in compact_widths.items():
+            header_view.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
+            header_view.resizeSection(column, width)
         header_view.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        for column in range(2, len(self.TABLE_COLUMNS)):
-            header_view.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeaderItem(1).setToolTip(
+            "Identificador completo de Impala en formato esquema.tabla. "
+            "Pasa el cursor por una fila para verlo completo si no cabe en pantalla."
+        )
+        header_tooltips = {
+            2: "Dueño actual de la tabla",
+            3: "Antigüedad en días",
+            4: "Tamaño en GB",
+            5: "Indica si la tabla está particionada",
+            6: "Estado de las estadísticas",
+            7: "Nivel de riesgo",
+            8: "Estado de sincronización local",
+        }
+        for column, tooltip in header_tooltips.items():
+            self.table.horizontalHeaderItem(column).setToolTip(tooltip)
         self.table.itemChanged.connect(self._selection_changed)
         self.table.cellClicked.connect(self._row_clicked)
         self.table.setSortingEnabled(True)
@@ -858,7 +974,7 @@ class MainWindow(QMainWindow):
         workspace.addWidget(self._build_inspector())
         workspace.setStretchFactor(0, 1)
         workspace.setStretchFactor(1, 0)
-        workspace.setSizes([930, 310])
+        workspace.setSizes([960, 280])
         layout.addWidget(workspace, 1)
         self.table.currentCellChanged.connect(
             lambda current_row, current_column, previous_row, previous_column: self._update_inspector(
@@ -954,8 +1070,8 @@ class MainWindow(QMainWindow):
     def _build_inspector(self) -> QWidget:
         inspector = QFrame()
         inspector.setObjectName("Inspector")
-        inspector.setMinimumWidth(285)
-        inspector.setMaximumWidth(355)
+        inspector.setMinimumWidth(270)
+        inspector.setMaximumWidth(340)
         layout = QVBoxLayout(inspector)
         layout.setContentsMargins(14, 9, 14, 9)
         layout.setSpacing(3)
@@ -1858,15 +1974,26 @@ class MainWindow(QMainWindow):
         item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         item.setForeground(QBrush(QColor("#0789A2" if checked else "#657A86")))
 
+    @staticmethod
+    def _qualified_table_name(item: Optional[QTableWidgetItem]) -> str:
+        if item is None:
+            return ""
+        return str(item.data(_TABLE_NAME_ROLE) or item.text())
+
+    def _table_name_at_row(self, row: int) -> str:
+        if row < 0 or row >= self.table.rowCount():
+            return ""
+        return self._qualified_table_name(self.table.item(row, 1))
+
     def _refresh_table(self) -> None:
         if not hasattr(self, "table"):
             return
         entries = self._visible_entries()
         active_table = ""
         if self.table.currentRow() >= 0 and self.table.item(self.table.currentRow(), 1):
-            active_table = self.table.item(self.table.currentRow(), 1).text()
+            active_table = self._table_name_at_row(self.table.currentRow())
         previously_checked = {
-            self.table.item(row, 1).text()
+            self._table_name_at_row(row)
             for row in range(self.table.rowCount())
             if self._is_selection_checked(self.table.item(row, 0))
         }
@@ -1920,6 +2047,15 @@ class MainWindow(QMainWindow):
                 zip(values, sort_values), start=1
             ):
                 item = SortableTableItem(value, sort_value)
+                item.setToolTip(str(value))
+                if column == 1:
+                    item.setData(_TABLE_NAME_ROLE, entry.table_name)
+                    item.setToolTip(
+                        "Nombre completo: {}\nEsquema: {}".format(
+                            entry.table_name,
+                            entry.table_name.rpartition(".")[0] or "—",
+                        )
+                    )
                 if column in {2, 3, 4, 5, 6, 7, 8}:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 self.table.setItem(row, column, item)
@@ -1933,7 +2069,7 @@ class MainWindow(QMainWindow):
             (
                 row
                 for row in range(self.table.rowCount())
-                if self.table.item(row, 1).text() == active_table
+                if self._table_name_at_row(row) == active_table
             ),
             0 if entries else -1,
         )
@@ -2033,7 +2169,7 @@ class MainWindow(QMainWindow):
         for row in range(self.table.rowCount()):
             if not self._is_selection_checked(self.table.item(row, 0)):
                 continue
-            table_name = self.table.item(row, 1).text()
+            table_name = self._table_name_at_row(row)
             entry = self._entries_by_name.get(table_name)
             if entry:
                 result.append(entry)
@@ -2086,7 +2222,7 @@ class MainWindow(QMainWindow):
             self.age_gauge.set_age(0)
             return
 
-        table_name = self.table.item(row, 1).text()
+        table_name = self._table_name_at_row(row)
         entry = self._entries_by_name.get(table_name)
         if entry is None:
             return
@@ -2135,7 +2271,7 @@ class MainWindow(QMainWindow):
         row = self.table.currentRow()
         if row < 0:
             return
-        table_name = self.table.item(row, 1).text()
+        table_name = self._table_name_at_row(row)
         entry = self._entries_by_name.get(table_name)
         if entry is None or entry.local_state != "conflict":
             return
@@ -3912,7 +4048,7 @@ class MainWindow(QMainWindow):
         first_row = -1
         self.table.blockSignals(True)
         for row in range(self.table.rowCount()):
-            is_risk = self.table.item(row, 1).text() in tables
+            is_risk = self._table_name_at_row(row) in tables
             self._set_selection_checked(self.table.item(row, 0), is_risk)
             if is_risk and first_row < 0:
                 first_row = row
@@ -3933,7 +4069,7 @@ class MainWindow(QMainWindow):
         first_row = -1
         self.table.blockSignals(True)
         for row in range(self.table.rowCount()):
-            is_risk = self.table.item(row, 1).text() in tables
+            is_risk = self._table_name_at_row(row) in tables
             self._set_selection_checked(
                 self.table.item(row, 0), is_risk
             )

@@ -98,6 +98,21 @@ QPushButton[nav="true"][active="true"] {
     color: #7BEAFF;
     border-left: 3px solid #31D7F4;
 }
+QPushButton[nav="true"][compactNav="true"] {
+    padding: 0;
+    text-align: center;
+}
+#SidebarToggle {
+    color: #71E5F7;
+    background: #0D2232;
+    border: 1px solid #234156;
+    border-radius: 7px;
+    padding: 0;
+}
+#SidebarToggle:hover {
+    background: #153248;
+    border-color: #31D7F4;
+}
 #SideStatus {
     background: #0B1D2C;
     border: 1px solid #183349;
