@@ -869,8 +869,14 @@ class MainWindow(QMainWindow):
         self.search.textChanged.connect(self._catalog_search_changed)
         controls.addWidget(self.search, 1)
         controls.addStretch(1)
-        self.pending_label = QLabel("")
+        self.pending_label = QPushButton("")
         self.pending_label.setObjectName("PendingPill")
+        self.pending_label.setFixedHeight(28)
+        self.pending_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.pending_label.setToolTip(
+            "Ver los cambios locales pendientes y resolver sus conflictos"
+        )
+        self.pending_label.clicked.connect(self._show_pending_changes)
         controls.addWidget(self.pending_label)
         self.select_all_button = QPushButton("✓  Seleccionar visibles")
         self.select_all_button.setFixedHeight(28)
@@ -911,7 +917,7 @@ class MainWindow(QMainWindow):
         self.table.setColumnHidden(2, True)
         self.table.horizontalHeaderItem(1).setToolTip(
             "Identificador completo de Impala en formato esquema.tabla. "
-            "Pasa el cursor por una fila para verlo completo si no cabe en pantalla."
+            "Haz doble clic o usa el menú contextual para copiarlo."
         )
         header_tooltips = {
             2: "Dueño actual de la tabla",
@@ -926,9 +932,13 @@ class MainWindow(QMainWindow):
             self.table.horizontalHeaderItem(column).setToolTip(tooltip)
         self.table.itemChanged.connect(self._selection_changed)
         self.table.cellClicked.connect(self._row_clicked)
+        self.table.cellDoubleClicked.connect(self._table_cell_double_clicked)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._show_table_context_menu)
         self.table.setSortingEnabled(True)
         header_view.setSortIndicatorShown(True)
         header_view.setSectionsClickable(True)
+        header_view.setSortIndicator(3, Qt.SortOrder.DescendingOrder)
         self.table.sortItems(3, Qt.SortOrder.DescendingOrder)
 
         actions = QHBoxLayout()
@@ -1084,22 +1094,35 @@ class MainWindow(QMainWindow):
         self.catalog_sync_context.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self.catalog_sync_context)
 
-        detail = QLabel(
-            "Keeper está consultando la carga central y validando su origen. "
-            "La lista aparecerá solamente cuando finalice la sincronización."
+        self.catalog_sync_detail = QLabel(
+            "Preparando una vista actualizada de tus tablas. Puedes seguir "
+            "consultando la terminal mientras finaliza."
         )
-        detail.setObjectName("CatalogSyncDetail")
-        detail.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        detail.setWordWrap(True)
-        detail.setMaximumWidth(620)
-        layout.addWidget(detail, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.catalog_sync_detail.setObjectName("CatalogSyncDetail")
+        self.catalog_sync_detail.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.catalog_sync_detail.setWordWrap(True)
+        self.catalog_sync_detail.setMaximumWidth(720)
+        self.catalog_sync_detail.setMinimumHeight(42)
+        self.catalog_sync_detail.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Minimum,
+        )
+        layout.addWidget(
+            self.catalog_sync_detail, 0, Qt.AlignmentFlag.AlignHCenter
+        )
 
-        progress = QProgressBar()
-        progress.setObjectName("CatalogSyncProgress")
-        progress.setRange(0, 0)
-        progress.setTextVisible(False)
-        progress.setFixedSize(380, 9)
-        layout.addWidget(progress, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.catalog_sync_progress = QProgressBar()
+        self.catalog_sync_progress.setObjectName("CatalogSyncProgress")
+        self.catalog_sync_progress.setRange(
+            0, max(1, len(timeline_stages("catalog_sync")))
+        )
+        self.catalog_sync_progress.setValue(0)
+        self.catalog_sync_progress.setFormat("SINCRONIZACIÓN   %p%")
+        self.catalog_sync_progress.setTextVisible(True)
+        self.catalog_sync_progress.setFixedSize(460, 20)
+        layout.addWidget(
+            self.catalog_sync_progress, 0, Qt.AlignmentFlag.AlignHCenter
+        )
         layout.addStretch(1)
         return state
 
@@ -1113,13 +1136,13 @@ class MainWindow(QMainWindow):
 
         radar = QVBoxLayout()
         radar.setSpacing(1)
-        radar_label = QLabel("RADAR")
+        radar_label = QLabel("ATENCIÓN")
         radar_label.setObjectName("DeckEyebrow")
         radar.addWidget(radar_label)
         radar_row = QHBoxLayout()
         recreate_value = QLabel("0")
         recreate_value.setObjectName("RadarValue")
-        radar_copy = QLabel("sobre el umbral\nde acción")
+        radar_copy = QLabel("tablas necesitan\nrevisión")
         radar_copy.setObjectName("RadarCopy")
         radar_row.addWidget(recreate_value)
         radar_row.addWidget(radar_copy)
@@ -1127,7 +1150,7 @@ class MainWindow(QMainWindow):
         radar.addLayout(radar_row)
         layout.addLayout(radar, 2)
 
-        total = self._signal_cell("0", "EN CUSTODIA", "#31D7F4")
+        total = self._signal_cell("0", "TABLAS", "#31D7F4")
         soon = self._signal_cell("0", "PLANIFICAR", "#FFBE55")
         stats = self._signal_cell("0", "STATS PEND.", "#A78BFA")
         volume = self._signal_cell("0.00 GB", "VOLUMEN TOTAL", "#49D9A8")
@@ -2126,7 +2149,12 @@ class MainWindow(QMainWindow):
         self.catalog_empty_detail.setText(detail)
         self.catalog_stack.setCurrentWidget(self.catalog_empty_state)
 
-    def _show_catalog_syncing_state(self, owner: Optional[str] = None) -> None:
+    def _show_catalog_syncing_state(
+        self,
+        owner: Optional[str] = None,
+        *,
+        reset: bool = False,
+    ) -> None:
         if not hasattr(self, "catalog_stack"):
             return
         dsn = self.runtime.settings.impala.dsn.strip() or "sin configurar"
@@ -2134,6 +2162,23 @@ class MainWindow(QMainWindow):
         self.catalog_sync_context.setText(
             "DSN ODBC · {}    |    USUARIO · {}".format(dsn, scoped_owner)
         )
+        if reset:
+            total = max(1, len(timeline_stages("catalog_sync")))
+            self.catalog_sync_progress.setRange(0, total)
+            self.catalog_sync_progress.setValue(0)
+            self.catalog_sync_detail.setText(
+                "Preparando una vista actualizada de tus tablas. Puedes seguir "
+                "consultando la terminal mientras finaliza."
+            )
+            self.table_progress.setRange(0, total)
+            self.table_progress.setValue(0)
+            self.table_progress.setFormat("SINCRONIZACIÓN   %p%")
+            self.batch_progress.setRange(0, total)
+            self.batch_progress.setValue(0)
+            self.batch_progress.setFormat("SINCRONIZACIÓN   %p%")
+            self.table_progress_label.setText(
+                "Preparando sincronización con Impala"
+            )
         self.catalog_stack.setCurrentWidget(self.catalog_sync_state)
 
     def _owner_selected(self, index: int) -> None:
@@ -2205,6 +2250,40 @@ class MainWindow(QMainWindow):
         if row < 0 or row >= self.table.rowCount():
             return ""
         return self._qualified_table_name(self.table.item(row, 1))
+
+    def _copy_table_name(self, row: int) -> None:
+        table_name = self._table_name_at_row(row)
+        if not table_name:
+            return
+        QApplication.clipboard().setText(table_name)
+        self.statusBar().showMessage(
+            "Identificador copiado: {}".format(table_name), 3500
+        )
+
+    def _table_cell_double_clicked(self, row: int, column: int) -> None:
+        if column == 1:
+            self._copy_table_name(row)
+
+    def _show_table_context_menu(self, position) -> None:
+        row = self.table.rowAt(position.y())
+        if row < 0:
+            return
+        self.table.setCurrentCell(row, 1)
+        table_name = self._table_name_at_row(row)
+        if not table_name:
+            return
+        menu = QMenu(self.table)
+        copy_action = menu.addAction("Copiar identificador completo")
+        entry = self._entries_by_name.get(table_name)
+        resolve_action = None
+        if entry is not None and entry.local_state == "conflict":
+            menu.addSeparator()
+            resolve_action = menu.addAction("Resolver conflicto local…")
+        selected = menu.exec(self.table.viewport().mapToGlobal(position))
+        if selected is copy_action:
+            self._copy_table_name(row)
+        elif resolve_action is not None and selected is resolve_action:
+            self._resolve_conflict(table_name)
 
     def _refresh_table(self) -> None:
         if not hasattr(self, "table"):
@@ -2281,7 +2360,8 @@ class MainWindow(QMainWindow):
                 if column == 1:
                     item.setData(_TABLE_NAME_ROLE, entry.table_name)
                     item.setToolTip(
-                        "Nombre completo: {}\nEsquema: {}".format(
+                        "Nombre completo: {}\nEsquema: {}\n"
+                        "Doble clic para copiar el identificador completo.".format(
                             entry.table_name,
                             entry.table_name.rpartition(".")[0] or "—",
                         )
@@ -2315,8 +2395,12 @@ class MainWindow(QMainWindow):
             if conflicts:
                 text += " · {} conflicto(s)".format(conflicts)
             self.pending_label.setText(text)
+            self.pending_label.setProperty("hasConflicts", bool(conflicts))
+            self.pending_label.style().unpolish(self.pending_label)
+            self.pending_label.style().polish(self.pending_label)
             self.pending_label.show()
         else:
+            self.pending_label.setProperty("hasConflicts", False)
             self.pending_label.hide()
 
     @staticmethod
@@ -2500,21 +2584,78 @@ class MainWindow(QMainWindow):
         self.resolve_conflict_button.setVisible(entry.local_state == "conflict")
         self.age_gauge.set_age(entry.age_days)
 
+    def _show_pending_changes(self) -> None:
+        pending = self.runtime.catalog.pending_changes()
+        if not pending:
+            self.statusBar().showMessage("No hay cambios locales pendientes", 3500)
+            return
+        conflicts = [change for change in pending if change.get("state") == "conflict"]
+        waiting = [
+            change for change in pending if change.get("state") != "conflict"
+        ]
+        menu = QMenu(self.pending_label)
+        summary = menu.addAction(
+            "{} pendiente(s) · {} conflicto(s)".format(
+                len(pending), len(conflicts)
+            )
+        )
+        summary.setEnabled(False)
+        if conflicts:
+            menu.addSeparator()
+            heading = menu.addAction("CONFLICTOS — seleccione uno para resolver")
+            heading.setEnabled(False)
+            for change in conflicts:
+                table_name = str(change.get("table_name") or "")
+                action = menu.addAction(table_name)
+                action.setData(table_name)
+        if waiting:
+            menu.addSeparator()
+            heading = menu.addAction("ESPERANDO CONFIRMACIÓN DE IMPALA")
+            heading.setEnabled(False)
+            for change in waiting:
+                table_name = str(change.get("table_name") or "")
+                operation = str(change.get("operation") or "cambio local")
+                action = menu.addAction("{}  ·  {}".format(table_name, operation))
+                action.setEnabled(False)
+        selected = menu.exec(
+            self.pending_label.mapToGlobal(
+                self.pending_label.rect().bottomLeft()
+            )
+        )
+        if selected is not None and selected.data():
+            self._resolve_conflict(str(selected.data()))
+
     def _resolve_current_conflict(self) -> None:
         row = self.table.currentRow()
-        if row < 0:
-            return
-        table_name = self._table_name_at_row(row)
-        entry = self._entries_by_name.get(table_name)
-        if entry is None or entry.local_state != "conflict":
+        if row >= 0:
+            self._resolve_conflict(self._table_name_at_row(row))
+
+    def _resolve_conflict(self, table_name: str) -> None:
+        pending = next(
+            (
+                change
+                for change in self.runtime.catalog.pending_changes()
+                if change.get("table_name") == table_name
+                and change.get("state") == "conflict"
+            ),
+            None,
+        )
+        if pending is None:
+            self.statusBar().showMessage(
+                "Esta tabla ya no tiene un conflicto pendiente", 3500
+            )
             return
         dialog = QMessageBox(self)
         dialog.setWindowTitle("Resolver conflicto de catálogo")
         dialog.setIcon(QMessageBox.Icon.Warning)
-        dialog.setText("La nueva carga de Impala contradice el cambio local.")
+        dialog.setText("Impala y Keeper tienen datos distintos para esta tabla.")
         dialog.setInformativeText(
-            "Usar Impala descarta el ajuste local pendiente. Mantener local conserva "
-            "el cambio visible y espera que una carga central posterior lo confirme."
+            "Tabla: {}\nCambio local: {}\n\n"
+            "Usar Impala descarta el ajuste pendiente. Mantener local conserva el "
+            "cambio hasta que una carga central posterior lo confirme.".format(
+                table_name,
+                str(pending.get("operation") or "ajuste pendiente"),
+            )
         )
         use_impala = dialog.addButton(
             "Usar Impala", QMessageBox.ButtonRole.AcceptRole
@@ -3091,6 +3232,26 @@ class MainWindow(QMainWindow):
     def _update_queue_progress(self) -> None:
         if not hasattr(self, "batch_progress"):
             return
+        # Catalog synchronization is a first-class operation outside the job
+        # queue.  Do not let an empty queue overwrite its four-step progress
+        # with the generic "TABLA 0%" / "LOTE 0%" state.
+        if (
+            self._catalog_sync_in_progress
+            and self._active_operation == "catalog_sync"
+        ):
+            total = max(1, len(timeline_stages("catalog_sync")))
+            current = max(0, min(self.execution_timeline.current, total))
+            self.table_progress.setRange(0, total)
+            self.table_progress.setValue(current)
+            self.table_progress.setFormat("SINCRONIZACIÓN   %p%")
+            self.batch_progress.setRange(0, total)
+            self.batch_progress.setValue(current)
+            self.batch_progress.setFormat("SINCRONIZACIÓN   %p%")
+            self._update_live_indicator()
+            return
+
+        self.table_progress.setFormat("TABLA   %p%")
+        self.batch_progress.setFormat("LOTE   %v/%m   %p%")
         session_items = [
             item for item in self.operation_queue.snapshot() if item.status != "canceled"
         ]
@@ -3427,7 +3588,7 @@ class MainWindow(QMainWindow):
         self._set_busy(True)
         # Replace the catalog immediately with an explicit activity state. This
         # prevents a blank/old table from looking like a validated DSN result.
-        self._show_catalog_syncing_state(selected_owner)
+        self._show_catalog_syncing_state(selected_owner, reset=True)
         self._refresh_mode_status()
         self._refresh_last_refresh()
         self._append_terminal(
@@ -3726,6 +3887,43 @@ class MainWindow(QMainWindow):
         stages = timeline_stages(operation)
         if not stages:
             return
+        if operation == "catalog_sync":
+            total = len(stages)
+            current = max(0, min(current, total))
+            friendly_labels = {
+                1: "Conectando con Impala",
+                2: "Consultando tus tablas",
+                3: "Validando la información recibida",
+                4: "Actualizando Keeper",
+            }
+            friendly = friendly_labels.get(current, label)
+            state = "complete" if current >= total else "running"
+            self.execution_timeline.set_progress(
+                current,
+                state,
+                operation=operation,
+            )
+            if hasattr(self, "catalog_sync_progress"):
+                self.catalog_sync_progress.setRange(0, total)
+                self.catalog_sync_progress.setValue(current)
+            if hasattr(self, "catalog_sync_detail"):
+                self.catalog_sync_detail.setText(
+                    "{}. Keeper mantendrá esta vista actualizada al finalizar.".format(
+                        friendly
+                    )
+                )
+            self.table_progress.setRange(0, total)
+            self.table_progress.setValue(current)
+            self.table_progress.setFormat("SINCRONIZACIÓN   %p%")
+            self.batch_progress.setRange(0, total)
+            self.batch_progress.setValue(current)
+            self.batch_progress.setFormat("SINCRONIZACIÓN   %p%")
+            self.table_progress_label.setText(
+                "Sincronización · {}/{} · {}".format(current, total, friendly)
+            )
+            self._update_live_indicator()
+            return
+
         self.execution_timeline.set_progress(
             current,
             "complete" if current >= len(stages) else "running",
@@ -3733,6 +3931,8 @@ class MainWindow(QMainWindow):
         )
         self.table_progress.setRange(0, len(stages))
         self.table_progress.setValue(current)
+        self.table_progress.setFormat("TABLA   %p%")
+        self.batch_progress.setFormat("LOTE   %v/%m   %p%")
         self.table_progress_label.setText(
             "{} · {}/{} {}".format(
                 timeline_title(operation), current, len(stages), label
@@ -4540,10 +4740,16 @@ class MainWindow(QMainWindow):
         state, refresh = self._catalog_source_state()
         if state == "no_dsn":
             self.last_refresh_label.setText("Sin DSN de Impala")
+            self.last_refresh_label.setToolTip(
+                "Configure o seleccione un DSN ODBC de Impala"
+            )
             return
         if state == "failed":
             self.last_refresh_label.setText(
                 "DSN: {}\nSin información visible".format(dsn)
+            )
+            self.last_refresh_label.setToolTip(
+                "La última consulta al DSN {} no se completó".format(dsn)
             )
             return
         if state == "syncing":
@@ -4552,17 +4758,34 @@ class MainWindow(QMainWindow):
                     dsn, self._sync_owner
                 )
             )
+            self.last_refresh_label.setToolTip(
+                "Keeper está consultando Impala en este momento"
+            )
             return
         if state in {"mismatch", "unverified"}:
             self.last_refresh_label.setText(
                 "DSN: {}\nPendiente de sincronización".format(dsn)
             )
+            self.last_refresh_label.setToolTip(
+                "Todavía no hay información validada para este usuario y DSN"
+            )
             return
         measured_at = self._short_datetime(str(refresh.get("measured_at") or ""))
+        checked_at = self._short_datetime(str(refresh.get("checked_at") or ""))
+        loaded_at = self._short_datetime(str(refresh.get("loaded_at") or ""))
+        verified_at = checked_at or loaded_at
+        display_at = verified_at or measured_at or "validado"
+        self.last_refresh_label.setToolTip(
+            "Información central: {}\nVerificada por Keeper: {}\nDSN: {}".format(
+                measured_at or "sin fecha informada",
+                verified_at or "sin hora local registrada",
+                dsn,
+            )
+        )
         if state == "empty":
             self.last_refresh_label.setText(
-                "Snapshot: {}\nSin tablas para {}".format(
-                    measured_at or "validado", self._active_owner
+                "Actualizado: {}\nSin tablas para {}".format(
+                    display_at, self._active_owner
                 )
             )
             return
@@ -4574,8 +4797,8 @@ class MainWindow(QMainWindow):
             "rejected_mutation": "carga inconsistente",
         }.get(refresh.get("status"), "snapshot válido")
         self.last_refresh_label.setText(
-            "Snapshot: {}\n{} · {} tablas".format(
-                measured_at,
+            "Actualizado: {}\n{} · {} tablas".format(
+                display_at,
                 status,
                 refresh.get(
                     "row_count",

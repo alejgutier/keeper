@@ -4,7 +4,8 @@ from copy import deepcopy
 from datetime import date
 from typing import Callable, Dict, Iterable, List, Optional
 
-from PySide6.QtCore import QDate, Qt, QThreadPool, QTime
+from PySide6.QtCore import QDate, QPointF, Qt, QThreadPool, QTime
+from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -20,6 +21,8 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QSpinBox,
+    QStyle,
+    QStyleOptionSpinBox,
     QTabWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -54,6 +57,42 @@ class _SortableTableItem(QTableWidgetItem):
             return left < right
         except TypeError:
             return str(left).casefold() < str(right).casefold()
+
+
+class _VisibleArrowSpinBox(QSpinBox):
+    """Spin box whose arrows remain visible under the corporate Windows theme."""
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        option = QStyleOptionSpinBox()
+        self.initStyleOption(option)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(QColor("#183344"), 1.8)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        for sub_control, upward in (
+            (QStyle.SubControl.SC_SpinBoxUp, True),
+            (QStyle.SubControl.SC_SpinBoxDown, False),
+        ):
+            rect = self.style().subControlRect(
+                QStyle.ComplexControl.CC_SpinBox,
+                option,
+                sub_control,
+                self,
+            )
+            center = rect.center()
+            offset = 3.3
+            vertical = -2.0 if upward else 2.0
+            painter.drawLine(
+                QPointF(center.x() - offset, center.y() + vertical),
+                QPointF(center.x(), center.y() - vertical),
+            )
+            painter.drawLine(
+                QPointF(center.x(), center.y() - vertical),
+                QPointF(center.x() + offset, center.y() + vertical),
+            )
 
 
 WEEK_LABELS = {
@@ -149,11 +188,11 @@ class RiskWindowDialog(QDialog):
         explanation.setWordWrap(True)
         layout.addWidget(explanation)
         form = QFormLayout()
-        self.start_day = QSpinBox()
+        self.start_day = _VisibleArrowSpinBox()
         self.start_day.setRange(1, 365)
         self.start_day.setSuffix(" días")
         self.start_day.setValue(start_day)
-        self.end_day = QSpinBox()
+        self.end_day = _VisibleArrowSpinBox()
         self.end_day.setRange(1, 365)
         self.end_day.setSuffix(" días")
         self.end_day.setValue(end_day)
@@ -164,6 +203,8 @@ class RiskWindowDialog(QDialog):
             QDialogButtonBox.StandardButton.Save
             | QDialogButtonBox.StandardButton.Cancel
         )
+        buttons.button(QDialogButtonBox.StandardButton.Save).setText("Guardar")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Cancelar")
         buttons.accepted.connect(self._validate_and_accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)

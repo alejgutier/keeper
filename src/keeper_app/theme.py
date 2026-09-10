@@ -410,8 +410,23 @@ QPushButton[conflict="true"]:hover { background: #4A3078; }
     color: #785300;
     border: 1px solid #E9D08A;
     border-radius: 8px;
-    padding: 7px 10px;
+    min-height: 26px;
+    max-height: 28px;
+    padding: 0 10px;
     font-weight: 700;
+}
+#PendingPill:hover {
+    background: #FFE7A8;
+    border-color: #D8B557;
+}
+#PendingPill[hasConflicts="true"] {
+    background: #F0E7FF;
+    color: #5B2A86;
+    border-color: #C5A7ED;
+}
+#PendingPill[hasConflicts="true"]:hover {
+    background: #E7DAFC;
+    border-color: #A981D9;
 }
 
 /* Work surface */
@@ -452,11 +467,15 @@ QPushButton[conflict="true"]:hover { background: #4A3078; }
 #CatalogSyncProgress {
     background: #132F42;
     border: 1px solid #285069;
-    border-radius: 4px;
+    border-radius: 9px;
+    color: #F2FBFD;
+    font-size: 10px;
+    font-weight: 800;
+    text-align: center;
 }
 #CatalogSyncProgress::chunk {
     background: #31D7F4;
-    border-radius: 3px;
+    border-radius: 8px;
 }
 #CatalogEmptyMark {
     color: #07131F;
