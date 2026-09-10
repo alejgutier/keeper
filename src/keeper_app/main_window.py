@@ -854,6 +854,10 @@ class MainWindow(QMainWindow):
         self.search_toggle_button.setToolTip("Mostrar u ocultar el filtro de tablas")
         self.search_toggle_button.clicked.connect(self._toggle_catalog_search)
         controls.addWidget(self.search_toggle_button)
+        self.catalog_owner_label = QLabel()
+        self.catalog_owner_label.setObjectName("CatalogOwnerPill")
+        controls.addWidget(self.catalog_owner_label)
+        self._refresh_catalog_owner_label()
         self.search = QLineEdit()
         self.search.setPlaceholderText("Tabla, zona o señal…")
         self.search.setClearButtonEnabled(True)
@@ -893,13 +897,14 @@ class MainWindow(QMainWindow):
             4: 72,
             5: 62,
             6: 76,
-            7: 86,
+            7: 112,
             8: 112,
         }
         for column, width in compact_widths.items():
             header_view.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
             header_view.resizeSection(column, width)
         header_view.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.table.setColumnHidden(2, True)
         self.table.horizontalHeaderItem(1).setToolTip(
             "Identificador completo de Impala en formato esquema.tabla. "
             "Pasa el cursor por una fila para verlo completo si no cabe en pantalla."
@@ -1900,6 +1905,22 @@ class MainWindow(QMainWindow):
         index = self.owner_combo.findData(current)
         self.owner_combo.setCurrentIndex(index if index >= 0 else 0)
         self.owner_combo.blockSignals(False)
+        self._refresh_catalog_owner_label()
+
+    def _refresh_catalog_owner_label(self) -> None:
+        if not hasattr(self, "catalog_owner_label"):
+            return
+        owner = self._active_owner.strip() or self.runtime.pc_username
+        self.catalog_owner_label.setText("DUEÑO · {}".format(owner))
+        if owner.casefold() == self.runtime.pc_username.casefold():
+            detail = "Usuario de red del equipo y dueño consultado: {}".format(owner)
+        else:
+            detail = (
+                "Dueño consultado: {} · Usuario de red del equipo: {}".format(
+                    owner, self.runtime.pc_username
+                )
+            )
+        self.catalog_owner_label.setToolTip(detail)
 
     def _visible_entries(self) -> List[CatalogEntry]:
         entries = self._owner_entries()

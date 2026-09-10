@@ -203,6 +203,17 @@ QPushButton[sidePrimary="true"]:disabled {
 #PolicyValue { color: #FFCC6E; font-size: 14px; font-weight: 850; }
 #PolicyCopy { color: #8193A5; font-size: 8px; }
 #CompactCatalogTools { background: transparent; }
+#CatalogOwnerPill {
+    color: #36515E;
+    background: #E8F2F4;
+    border: 1px solid #C7DCE1;
+    border-radius: 8px;
+    min-height: 26px;
+    padding: 0 10px;
+    font-size: 9px;
+    font-weight: 850;
+    letter-spacing: 1px;
+}
 QPushButton[filterActive="true"] {
     color: #08677A;
     background: #DDF6FA;
