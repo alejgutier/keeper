@@ -1,4 +1,16 @@
-APP_STYLE = """
+from __future__ import annotations
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor, QPalette
+from PySide6.QtWidgets import (
+    QComboBox,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
+)
+
+
+BASE_STYLE = """
 QWidget {
     color: #13202D;
     font-family: "Aptos", "Segoe UI";
@@ -75,8 +87,8 @@ QPushButton[nav="true"] {
     background: transparent;
     border: none;
     border-radius: 8px;
-    min-height: 34px;
-    padding: 0 10px;
+    min-height: 40px;
+    padding: 0 11px;
     text-align: left;
     font-weight: 650;
 }
@@ -488,6 +500,21 @@ QHeaderView::section {
     border-left: 4px solid #FFBE55;
     border-radius: 11px;
 }
+#WatchSummary {
+    background: #102536;
+    border: 1px solid #2B5368;
+    border-left: 4px solid #31D7F4;
+    border-radius: 10px;
+}
+#WatchSummaryCount {
+    color: #F4FAFC;
+    font-size: 13px;
+    font-weight: 850;
+}
+#WatchSummaryDetail {
+    color: #A9BAC5;
+    font-size: 11px;
+}
 #ActivityMark {
     color: #53DDF5;
     font-size: 10px;
@@ -574,6 +601,21 @@ QTabBar::tab:selected { color: #0D8FA8; border-bottom: 2px solid #0D8FA8; }
     font-family: "Cascadia Mono", "Consolas";
     font-size: 10px;
 }
+#ElapsedTimeLabel {
+    color: #AFC3D0;
+    background: #102536;
+    border: 1px solid #284459;
+    border-radius: 7px;
+    padding: 5px 9px;
+    font-family: "Cascadia Mono", "Consolas";
+    font-size: 10px;
+    font-weight: 800;
+}
+#ElapsedTimeLabel[active="true"] {
+    color: #07131F;
+    background: #67E8F9;
+    border-color: #67E8F9;
+}
 QProgressBar {
     color: #D9E5EB;
     background: #132638;
@@ -588,13 +630,33 @@ QProgressBar::chunk {
     background: #22B8CF;
     border-radius: 5px;
 }
+#TerminalTableProgress, #TerminalBatchProgress {
+    color: #07131F;
+    background: #E4EDF0;
+    border: 2px solid #90A7B1;
+    border-radius: 8px;
+    min-height: 22px;
+    max-height: 22px;
+    text-align: center;
+    font-size: 10px;
+    font-weight: 900;
+}
+#TerminalTableProgress::chunk {
+    background: #57DCC4;
+    border-radius: 5px;
+}
+#TerminalBatchProgress::chunk {
+    background: #75D7F3;
+    border-radius: 5px;
+}
 #TerminalTitle { color: #DBE7EC; font-size: 10px; font-weight: 800; letter-spacing: 1px; }
 #TerminalLive {
-    color: #50DBAA;
-    background: #12352E;
+    color: #ECFFF9;
+    background: #0B5B4D;
+    border: 1px solid #32C99A;
     border-radius: 7px;
-    padding: 3px 8px;
-    font-size: 9px;
+    padding: 4px 9px;
+    font-size: 10px;
     font-weight: 800;
 }
 QScrollBar:vertical {
@@ -610,3 +672,124 @@ QScrollBar::handle:vertical {
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
 QToolTip { background: #07131F; color: white; border: none; padding: 6px; }
 """
+
+
+# Keeper uses its original single visual language: a light operational surface
+# with dark navigation, inspector and execution terminal.
+APP_STYLE = BASE_STYLE
+
+
+class _ComboPopupDelegate(QStyledItemDelegate):
+    """Paint every popup row explicitly instead of trusting the OS palette."""
+
+    def __init__(
+        self,
+        parent,
+        background: QColor,
+        foreground: QColor,
+        highlight: QColor,
+        highlighted_text: QColor,
+    ) -> None:
+        super().__init__(parent)
+        self._background = background
+        self._foreground = foreground
+        self._highlight = highlight
+        self._highlighted_text = highlighted_text
+
+    def paint(self, painter, option, index) -> None:
+        current = QStyleOptionViewItem(option)
+        active = bool(
+            current.state
+            & (QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_MouseOver)
+        )
+        painter.save()
+        painter.fillRect(
+            current.rect, self._highlight if active else self._background
+        )
+        painter.setPen(self._highlighted_text if active else self._foreground)
+        text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+        text_rect = current.rect.adjusted(9, 0, -9, 0)
+        text = current.fontMetrics.elidedText(
+            text, Qt.TextElideMode.ElideRight, max(1, text_rect.width())
+        )
+        painter.drawText(
+            text_rect,
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            text,
+        )
+        painter.restore()
+
+    def sizeHint(self, option, index):
+        hint = super().sizeHint(option, index)
+        hint.setHeight(max(32, hint.height()))
+        return hint
+
+
+class KeeperComboBox(QComboBox):
+    """Combo whose popup remains readable under managed Windows palettes."""
+
+    def __init__(self, *args, dark_popup: bool = False, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._dark_popup = bool(dark_popup)
+        self._apply_popup_contrast()
+
+    def _apply_popup_contrast(self) -> None:
+        if self._dark_popup:
+            background = QColor("#0B1927")
+            foreground = QColor("#EAF3F7")
+            highlight = QColor("#176078")
+            highlighted_text = QColor("#FFFFFF")
+            border = "#31536B"
+        else:
+            background = QColor("#FFFFFF")
+            foreground = QColor("#10232F")
+            highlight = QColor("#BDEBF2")
+            highlighted_text = QColor("#07131F")
+            border = "#8FA9B3"
+
+        popup = self.view()
+        palette = popup.palette()
+        for role in (
+            QPalette.ColorRole.Base,
+            QPalette.ColorRole.AlternateBase,
+            QPalette.ColorRole.Window,
+            QPalette.ColorRole.Button,
+        ):
+            palette.setColor(role, background)
+        for role in (
+            QPalette.ColorRole.Text,
+            QPalette.ColorRole.WindowText,
+            QPalette.ColorRole.ButtonText,
+        ):
+            palette.setColor(role, foreground)
+        palette.setColor(QPalette.ColorRole.Highlight, highlight)
+        palette.setColor(QPalette.ColorRole.HighlightedText, highlighted_text)
+        popup.setPalette(palette)
+        popup.viewport().setPalette(palette)
+        popup.setAutoFillBackground(True)
+        popup.viewport().setAutoFillBackground(True)
+        popup.setStyleSheet(
+            "QAbstractItemView {{ background-color:{background}; color:{foreground}; "
+            "border:1px solid {border}; outline:0; padding:4px; }}"
+            "QAbstractItemView::item {{ min-height:30px; padding:5px 9px; "
+            "background-color:{background}; color:{foreground}; }}"
+            "QAbstractItemView::item:hover, QAbstractItemView::item:selected {{ "
+            "background-color:{highlight}; color:{highlighted}; }}".format(
+                background=background.name(),
+                foreground=foreground.name(),
+                border=border,
+                highlight=highlight.name(),
+                highlighted=highlighted_text.name(),
+            )
+        )
+        # A delegate is the final authority for every row.  This avoids the
+        # Windows bug where normal rows are invisible until the first hover.
+        if not getattr(self, "_popup_delegate", None):
+            self._popup_delegate = _ComboPopupDelegate(
+                popup, background, foreground, highlight, highlighted_text
+            )
+        popup.setItemDelegate(self._popup_delegate)
+
+    def showPopup(self) -> None:
+        self._apply_popup_contrast()
+        super().showPopup()

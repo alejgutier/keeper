@@ -2,13 +2,12 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import date
-from typing import Dict, Iterable, List, Optional
+from typing import Callable, Dict, Iterable, List, Optional
 
-from PySide6.QtCore import QDate, Qt, QTime
+from PySide6.QtCore import QDate, Qt, QThreadPool, QTime
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
-    QComboBox,
     QDateEdit,
     QDialog,
     QDialogButtonBox,
@@ -31,7 +30,10 @@ from PySide6.QtWidgets import (
 
 from keeper_engine import CatalogEntry
 
-from .config import AppSettings, ReminderRule
+from .config import AppSettings, ImpalaSettings, ReminderRule
+from .error_messages import technical_summary
+from .theme import KeeperComboBox
+from .workers import FunctionWorker
 
 
 WEEK_LABELS = {
@@ -182,17 +184,17 @@ class ReminderRuleDialog(QDialog):
         root.addWidget(intro)
         form = QFormLayout()
         self.rule_form = form
-        self.trigger = QComboBox()
+        self.trigger = KeeperComboBox()
         for value in ("threshold", "weekly", "date", "monthly_week"):
             self.trigger.addItem(TRIGGER_LABELS[value], value)
         self.trigger.setCurrentIndex(
             max(0, self.trigger.findData(self._source.trigger_type))
         )
-        self.week = QComboBox()
+        self.week = KeeperComboBox()
         for value, label in WEEK_LABELS.items():
             self.week.addItem(label, value)
         self.week.setCurrentIndex(max(0, self.week.findData(self._source.week_of_month)))
-        self.day = QComboBox()
+        self.day = KeeperComboBox()
         for value, label in DAY_LABELS.items():
             self.day.addItem(label, value)
         self.day.setCurrentIndex(max(0, self.day.findData(self._source.weekday)))
@@ -279,12 +281,25 @@ class SettingsDialog(QDialog):
         self,
         settings: AppSettings,
         available_dsns: Iterable[str] = (),
+        catalog_test_callback: Optional[
+            Callable[[ImpalaSettings, str], Dict[str, object]]
+        ] = None,
+        catalog_owner: str = "",
         parent=None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Configuración de Keeper")
         self.resize(760, 640)
         self._settings = deepcopy(settings)
+        self._catalog_test_callback = catalog_test_callback
+        self._catalog_owner = catalog_owner.strip() or settings.default_owner
+        self._catalog_test_worker: Optional[FunctionWorker] = None
+        self._catalog_test_signature: Optional[tuple[str, str]] = None
+        self._catalog_test_abandoned = False
+        self._initial_catalog_signature = (
+            settings.impala.dsn.strip().casefold(),
+            settings.impala.source_table.strip().casefold(),
+        )
         self._risk_window_start_day = settings.risk_window_start_day
         self._reminder_rules = deepcopy(settings.reminders.rules)
         root = QVBoxLayout(self)
@@ -356,7 +371,7 @@ class SettingsDialog(QDialog):
 
         impala = QWidget()
         impala_form = QFormLayout(impala)
-        self.dsn = QComboBox()
+        self.dsn = KeeperComboBox()
         self.dsn.setEditable(True)
         for dsn in available_dsns:
             self.dsn.addItem(dsn)
@@ -368,6 +383,26 @@ class SettingsDialog(QDialog):
             "Sample y prioriza impala-virtual-prd. También puede escribir uno manualmente."
         )
         self.source_table = QLineEdit(settings.impala.source_table)
+        self.source_table.setPlaceholderText("base_de_datos.nombre_tabla")
+        self.test_source_button = QPushButton("✓  Probar tabla")
+        self.test_source_button.setToolTip(
+            "Comprueba el DSN, el contrato de columnas y el filtro por usuario "
+            "sin guardar cambios."
+        )
+        self.test_source_button.setEnabled(catalog_test_callback is not None)
+        self.test_source_button.clicked.connect(self._test_catalog_source)
+        source_row = QWidget()
+        source_layout = QHBoxLayout(source_row)
+        source_layout.setContentsMargins(0, 0, 0, 0)
+        source_layout.setSpacing(8)
+        source_layout.addWidget(self.source_table, 1)
+        source_layout.addWidget(self.test_source_button)
+        self.catalog_test_status = QLabel(
+            "Valide la tabla antes de cambiar la fuente del catálogo."
+        )
+        self.catalog_test_status.setObjectName("CatalogNotice")
+        self.catalog_test_status.setProperty("tone", "neutral")
+        self.catalog_test_status.setWordWrap(True)
         self.timeout = QSpinBox()
         self.timeout.setRange(5, 300)
         self.timeout.setValue(settings.impala.connection_timeout_seconds)
@@ -375,12 +410,15 @@ class SettingsDialog(QDialog):
             "Keeper usa la identidad configurada en el DSN. Cambiar el usuario visible "
             "solo filtra el catálogo y no suplanta credenciales."
         )
+        warning.setObjectName("WarningNotice")
         warning.setWordWrap(True)
-        warning.setStyleSheet("color:#8A5A00; background:#FFF7DF; padding:10px;")
         impala_form.addRow("DSN detectado", self.dsn)
-        impala_form.addRow("Tabla central", self.source_table)
+        impala_form.addRow("Tabla central", source_row)
+        impala_form.addRow("", self.catalog_test_status)
         impala_form.addRow("Timeout (segundos)", self.timeout)
         impala_form.addRow(warning)
+        self.dsn.currentTextChanged.connect(self._invalidate_catalog_test)
+        self.source_table.textChanged.connect(self._invalidate_catalog_test)
         tabs.addTab(impala, "Impala")
 
         reminders = QWidget()
@@ -507,7 +545,146 @@ class SettingsDialog(QDialog):
         del self._reminder_rules[row]
         self._render_reminders()
 
+    def _catalog_signature(self) -> tuple[str, str]:
+        return (
+            self.dsn.currentText().strip().casefold(),
+            self.source_table.text().strip().casefold(),
+        )
+
+    def _set_catalog_notice_tone(self, tone: str) -> None:
+        self.catalog_test_status.setProperty("tone", tone)
+        self.catalog_test_status.style().unpolish(self.catalog_test_status)
+        self.catalog_test_status.style().polish(self.catalog_test_status)
+        self.catalog_test_status.update()
+
+    def _invalidate_catalog_test(self, *_args) -> None:
+        if self._catalog_test_signature == self._catalog_signature():
+            return
+        self._catalog_test_signature = None
+        if self._catalog_test_worker is None:
+            self.catalog_test_status.setText(
+                "Configuración sin probar. La validación no reemplazará el snapshot local."
+            )
+            self._set_catalog_notice_tone("warning")
+
+    def _test_catalog_source(self) -> None:
+        if self._catalog_test_callback is None or self._catalog_test_worker is not None:
+            return
+        dsn = self.dsn.currentText().strip()
+        source_table = self.source_table.text().strip()
+        if not dsn or not source_table:
+            QMessageBox.warning(
+                self,
+                "Probar tabla central",
+                "Indique el DSN y la tabla central antes de ejecutar la prueba.",
+            )
+            return
+        candidate = ImpalaSettings(
+            enabled=True,
+            dsn=dsn,
+            source_table=source_table,
+            connection_timeout_seconds=self.timeout.value(),
+        )
+        signature = self._catalog_signature()
+        self.test_source_button.setEnabled(False)
+        self.test_source_button.setText("Probando…")
+        self.catalog_test_status.setText(
+            "Conectando a Impala y validando la consulta para {}…".format(
+                self._catalog_owner
+            )
+        )
+        self._set_catalog_notice_tone("info")
+        worker = FunctionWorker(
+            lambda: self._catalog_test_callback(candidate, self._catalog_owner)
+        )
+        self._catalog_test_worker = worker
+        worker.signals.result.connect(
+            lambda result: self._catalog_test_passed(result, signature)
+        )
+        worker.signals.error.connect(self._catalog_test_failed)
+        worker.signals.finished.connect(self._catalog_test_finished)
+        QThreadPool.globalInstance().start(worker)
+
+    def _catalog_test_passed(
+        self,
+        result: Dict[str, object],
+        signature: tuple[str, str],
+    ) -> None:
+        if self._catalog_test_abandoned:
+            return
+        if signature != self._catalog_signature():
+            self.catalog_test_status.setText(
+                "El DSN o la tabla cambiaron durante la prueba. Vuelva a validar."
+            )
+            self._set_catalog_notice_tone("warning")
+            return
+        self._catalog_test_signature = signature
+        matched_rows = bool(result.get("matched_rows"))
+        if matched_rows:
+            message = (
+                "Tabla compatible. La consulta y el filtro encontraron datos para {}."
+            ).format(self._catalog_owner)
+        else:
+            message = (
+                "Tabla compatible, pero no contiene filas para {} en la carga más reciente."
+            ).format(self._catalog_owner)
+        self.catalog_test_status.setText(message)
+        self._set_catalog_notice_tone("success")
+        if matched_rows:
+            QMessageBox.information(self, "Tabla central verificada", message)
+        else:
+            QMessageBox.warning(self, "Tabla central compatible", message)
+
+    def _catalog_test_failed(self, raw_error: str) -> None:
+        if self._catalog_test_abandoned:
+            return
+        summary = technical_summary(raw_error)
+        self._catalog_test_signature = None
+        self.catalog_test_status.setText(
+            "No se pudo validar la tabla. No se guardaron ni sincronizaron cambios."
+        )
+        self._set_catalog_notice_tone("error")
+        QMessageBox.warning(
+            self,
+            "Tabla central no válida",
+            "Keeper no pudo validar la fuente propuesta.\n\n{}\n\n"
+            "Revise el DSN, los permisos, el nombre de tabla y el contrato de columnas.".format(
+                summary
+            ),
+        )
+
+    def _catalog_test_finished(self) -> None:
+        if self._catalog_test_abandoned:
+            self._catalog_test_worker = None
+            return
+        self._catalog_test_worker = None
+        self.test_source_button.setText("✓  Probar tabla")
+        self.test_source_button.setEnabled(self._catalog_test_callback is not None)
+
+    def reject(self) -> None:
+        self._catalog_test_abandoned = True
+        super().reject()
+
     def _save(self) -> None:
+        if self._catalog_test_worker is not None:
+            QMessageBox.information(
+                self,
+                "Configuración",
+                "Espere a que termine la prueba de la tabla central.",
+            )
+            return
+        current_catalog_signature = self._catalog_signature()
+        if (
+            current_catalog_signature != self._initial_catalog_signature
+            and current_catalog_signature != self._catalog_test_signature
+        ):
+            QMessageBox.warning(
+                self,
+                "Configuración sin validar",
+                "Antes de guardar un DSN o una tabla central diferente, use "
+                "\"✓ Probar tabla\". La configuración actual no fue modificada.",
+            )
+            return
         value = deepcopy(self._settings)
         value.default_owner = self._settings.default_owner
         value.max_parallel_jobs = self.parallel.value()
@@ -583,14 +760,14 @@ class RecreateDialog(QDialog):
         preview_header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         layout.addWidget(self.preview)
         form = QFormLayout()
-        self.quality = QComboBox()
+        self.quality = KeeperComboBox()
         self.quality.addItem(
             "Estricto: esquema, contenido, total y registros por partición",
             "strict",
         )
         self.quality.addItem("Estándar: esquema, total y particiones", "standard")
         self.quality.addItem("Rápido: esquema y total", "rapid")
-        self.copy_mode = QComboBox()
+        self.copy_mode = KeeperComboBox()
         self.copy_mode.addItem(
             "Automática: Keeper decide según volumen y particiones", "auto"
         )
@@ -612,16 +789,12 @@ class RecreateDialog(QDialog):
         form.addRow("", self.compute)
         layout.addLayout(form)
         self.strategy_note = QLabel()
+        self.strategy_note.setObjectName("DialogHint")
         self.strategy_note.setWordWrap(True)
-        self.strategy_note.setStyleSheet(
-            "color:#475569; background:#EEF6FB; padding:10px;"
-        )
         layout.addWidget(self.strategy_note)
         self.preview_summary = QLabel()
+        self.preview_summary.setObjectName("DialogSuccessHint")
         self.preview_summary.setWordWrap(True)
-        self.preview_summary.setStyleSheet(
-            "font-weight:600; color:#0F4C5C; background:#E7F8FA; padding:10px;"
-        )
         layout.addWidget(self.preview_summary)
         self._all_partitioned = all_partitioned
         self._any_partitioned = any_partitioned
@@ -722,7 +895,7 @@ class StatsDialog(QDialog):
         self.setWindowTitle("Calcular estadísticas")
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel("Procesar {} tabla(s)".format(count)))
-        self.mode = QComboBox()
+        self.mode = KeeperComboBox()
         self.mode.addItem("COMPUTE STATS completo", "stats_full")
         if any_partitioned:
             self.mode.addItem(
@@ -756,7 +929,7 @@ class OwnerDialog(QDialog):
         layout = QFormLayout(self)
         layout.addRow(QLabel("Cambiar propietario de {} tabla(s)".format(count)))
         self.owner = QLineEdit()
-        self.kind = QComboBox()
+        self.kind = KeeperComboBox()
         self.kind.addItem("Usuario", "USER")
         self.kind.addItem("Rol", "ROLE")
         layout.addRow("Nuevo propietario", self.owner)
@@ -790,10 +963,8 @@ class PurgeDialog(QDialog):
         self.phrase = "DEPURAR {} TABLAS".format(len(table_names))
         layout = QVBoxLayout(self)
         warning = QLabel("Esta operación elimina las tablas y sus archivos de forma inmediata.")
+        warning.setObjectName("DangerNotice")
         warning.setWordWrap(True)
-        warning.setStyleSheet(
-            "font-size:16px; font-weight:700; color:#B42318; background:#FFF0EE; padding:12px;"
-        )
         layout.addWidget(warning)
         names = QPlainTextEdit("\n".join(table_names))
         names.setReadOnly(True)

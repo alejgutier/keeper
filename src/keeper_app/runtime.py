@@ -24,6 +24,7 @@ from keeper_engine import (
 
 from .config import (
     AppSettings,
+    ImpalaSettings,
     SettingsStore,
     app_data_dir,
     system_computer_name,
@@ -126,6 +127,16 @@ class KeeperRuntime:
         self._require_impala("probar la conexión")
         executor, _ = build_impala_services(self.settings.impala, self.catalog)
         executor.query("SELECT 1 AS keeper_connection_test")
+
+    def test_catalog_source(
+        self,
+        settings: ImpalaSettings,
+        owner: Optional[str] = None,
+    ) -> Dict[str, object]:
+        """Test a candidate DSN/source without persisting it or touching the snapshot."""
+        selected_owner = (owner or self.settings.default_owner).strip()
+        _, synchronizer = build_impala_services(settings, self.catalog)
+        return synchronizer.test_source(selected_owner)
 
     def run_operation(
         self,

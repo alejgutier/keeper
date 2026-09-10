@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 import random
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, Optional
 
 from keeper_engine import CatalogEntry, DbApiExecutor, LocalCatalogStore, QualifiedTable
 from keeper_engine.identifiers import sql_literal, validate_principal
@@ -12,6 +12,18 @@ from .config import ImpalaSettings
 
 _SAFE_DSN = re.compile(r"^[A-Za-z0-9_. ()-]+$")
 PREFERRED_DSN = "impala-virtual-prd"
+CATALOG_RESULT_COLUMNS = frozenset(
+    {
+        "table_name",
+        "owner",
+        "age_days",
+        "size_gb",
+        "file_format",
+        "is_partitioned",
+        "stats_state",
+        "measured_at",
+    }
+)
 
 
 def discover_impala_dsns() -> tuple[str, ...]:
@@ -101,24 +113,7 @@ class ImpalaCatalogSynchronizer:
             raise
         if progress_sink:
             progress_sink(2, "Consulta central recibida")
-        columns = {name.casefold(): index for index, name in enumerate(result.columns)}
-        required = {
-            "table_name",
-            "owner",
-            "age_days",
-            "size_gb",
-            "file_format",
-            "is_partitioned",
-            "stats_state",
-            "measured_at",
-        }
-        missing = required.difference(columns)
-        if missing:
-            raise RuntimeError(
-                "La consulta de catálogo no devolvió estas columnas: {}".format(
-                    ", ".join(sorted(missing))
-                )
-            )
+        columns = self._result_columns(result.columns)
         measurement_values = [
             str(row[columns["measured_at"]]).strip()
             for row in result.rows
@@ -170,10 +165,47 @@ class ImpalaCatalogSynchronizer:
             progress_sink(4, "Snapshot local confirmado")
         return len(entries)
 
-    def snapshot_sql(self, owner: str) -> str:
+    def test_source(self, owner: str) -> Dict[str, object]:
+        """Validate a candidate source without modifying the local snapshot."""
+        requested_owner = validate_principal(owner.strip())
+        result = self.executor.query(self.snapshot_sql(requested_owner, row_limit=1))
+        columns = self._result_columns(result.columns)
+        matched_rows = bool(
+            result.rows and result.rows[0][columns["table_name"]] is not None
+        )
+        measured_at = ""
+        if result.rows and result.rows[0][columns["measured_at"]] is not None:
+            measured_at = str(result.rows[0][columns["measured_at"]]).strip()
+        if not measured_at:
+            raise RuntimeError(
+                "La tabla central es accesible, pero no contiene una fecha de medición "
+                "válida en su carga más reciente"
+            )
+        return {
+            "owner": requested_owner,
+            "matched_rows": matched_rows,
+            "measured_at": measured_at,
+            "columns": tuple(sorted(CATALOG_RESULT_COLUMNS)),
+        }
+
+    @staticmethod
+    def _result_columns(column_names) -> Dict[str, int]:
+        columns = {
+            str(name).casefold(): index for index, name in enumerate(column_names)
+        }
+        missing = CATALOG_RESULT_COLUMNS.difference(columns)
+        if missing:
+            raise RuntimeError(
+                "La consulta de catálogo no devolvió estas columnas: {}".format(
+                    ", ".join(sorted(missing))
+                )
+            )
+        return columns
+
+    def snapshot_sql(self, owner: str, row_limit: Optional[int] = None) -> str:
         table = self.source_table.sql
         owner_literal = sql_literal(validate_principal(owner.strip()))
-        return f"""
+        statement = f"""
 WITH latest_ingestion AS (
     SELECT ingestion_year, ingestion_month, ingestion_day
     FROM {table}
@@ -227,6 +259,11 @@ FROM latest_measurement m
 WHERE NOT EXISTS (SELECT 1 FROM catalog_rows)
 ORDER BY age_days DESC, size_gb DESC
 """.strip()
+        if row_limit is not None:
+            if row_limit < 1:
+                raise ValueError("row_limit debe ser mayor que cero")
+            statement += "\nLIMIT {}".format(int(row_limit))
+        return statement
 
     @staticmethod
     def _as_bool(value) -> bool:

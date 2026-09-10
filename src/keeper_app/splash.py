@@ -110,7 +110,7 @@ def render_keeper_splash(
     painter.drawText(
         QRectF(201, 139, 480, 28),
         Qt.AlignmentFlag.AlignVCenter,
-        "IMPALA TABLE OPERATIONS",
+        "GOBIERNO DE TABLAS IMPALA",
     )
 
     painter.setFont(_font(23, QFont.Weight.DemiBold))

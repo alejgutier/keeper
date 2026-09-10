@@ -7,13 +7,31 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
-from PySide6.QtCore import QObject, QRectF, Qt, QThreadPool, QTimer, Signal
-from PySide6.QtGui import QAction, QBrush, QColor, QCloseEvent, QIcon, QPainter, QPen
+from PySide6.QtCore import (
+    QPointF,
+    QObject,
+    QRectF,
+    QSize,
+    Qt,
+    QThreadPool,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import (
+    QAction,
+    QBrush,
+    QColor,
+    QCloseEvent,
+    QIcon,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QCheckBox,
-    QComboBox,
     QDialog,
     QFrame,
     QFileDialog,
@@ -67,8 +85,65 @@ from .reminders import ReminderEvaluator, classify_entry
 from .queueing import OperationQueue, QueueItem
 from .runtime import BatchProgress, BatchResult, KeeperRuntime
 from .scheduling import catalog_refresh_due, local_datetime
-from .theme import APP_STYLE
+from .theme import APP_STYLE, KeeperComboBox
 from .workers import FunctionWorker
+
+
+def _navigation_icon(kind: str, size: int = 22) -> QIcon:
+    """Draw crisp, font-independent navigation symbols for the sidebar."""
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = QPen(QColor("#71E5F7"), 1.8)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+
+    if kind == "tables":
+        painter.drawRoundedRect(QRectF(3.0, 3.5, 16.0, 15.0), 2.5, 2.5)
+        painter.drawLine(QPointF(3.5, 8.5), QPointF(18.5, 8.5))
+        painter.drawLine(QPointF(8.3, 4.0), QPointF(8.3, 18.0))
+    elif kind == "queue":
+        for row, width in enumerate((11.0, 14.0, 9.0)):
+            y = 5.0 + row * 5.8
+            painter.drawRoundedRect(QRectF(3.0, y - 1.5, 3.0, 3.0), 0.8, 0.8)
+            painter.drawLine(QPointF(8.5, y), QPointF(8.5 + width, y))
+    elif kind == "history":
+        painter.drawEllipse(QRectF(3.0, 3.0, 16.0, 16.0))
+        painter.drawLine(QPointF(11.0, 6.7), QPointF(11.0, 11.0))
+        painter.drawLine(QPointF(11.0, 11.0), QPointF(14.6, 13.0))
+    elif kind == "watch":
+        path = QPainterPath(QPointF(2.5, 11.0))
+        path.cubicTo(6.0, 5.2, 16.0, 5.2, 19.5, 11.0)
+        path.cubicTo(16.0, 16.8, 6.0, 16.8, 2.5, 11.0)
+        painter.drawPath(path)
+        painter.drawEllipse(QRectF(8.2, 8.2, 5.6, 5.6))
+    elif kind == "alerts":
+        bell = QPainterPath(QPointF(6.2, 15.5))
+        bell.lineTo(7.3, 13.6)
+        bell.lineTo(7.3, 9.2)
+        bell.cubicTo(7.3, 4.6, 14.7, 4.6, 14.7, 9.2)
+        bell.lineTo(14.7, 13.6)
+        bell.lineTo(15.8, 15.5)
+        bell.closeSubpath()
+        painter.drawPath(bell)
+        painter.drawLine(QPointF(9.4, 18.0), QPointF(12.6, 18.0))
+        painter.drawLine(QPointF(11.0, 3.2), QPointF(11.0, 4.5))
+    elif kind == "settings":
+        painter.drawEllipse(QRectF(6.0, 6.0, 10.0, 10.0))
+        painter.drawEllipse(QRectF(9.0, 9.0, 4.0, 4.0))
+        for start, end in (
+            ((11.0, 2.5), (11.0, 5.0)),
+            ((11.0, 17.0), (11.0, 19.5)),
+            ((2.5, 11.0), (5.0, 11.0)),
+            ((17.0, 11.0), (19.5, 11.0)),
+        ):
+            painter.drawLine(QPointF(*start), QPointF(*end))
+
+    painter.end()
+    return QIcon(pixmap)
 
 
 class EventBridge(QObject):
@@ -349,6 +424,7 @@ class MainWindow(QMainWindow):
         self._workers = set()
         self._busy = False
         self._active_operation: Optional[str] = None
+        self._busy_started_at: Optional[datetime] = None
         self._force_exit = False
         self._tray_notice_shown = False
         self._last_sync_attempt_at: Optional[datetime] = None
@@ -364,6 +440,7 @@ class MainWindow(QMainWindow):
         self._active_reminder_rule_ids: List[str] = []
         self._active_reminder_tables: List[str] = []
         self._active_reminder_owner = ""
+        self._watch_table_names: List[str] = []
         self._active_owner = self.runtime.pc_username
         self._sync_owner = self._active_owner
         self._sync_is_manual = False
@@ -379,6 +456,10 @@ class MainWindow(QMainWindow):
         self.setStyleSheet(APP_STYLE)
         self.setWindowIcon(self._app_icon())
         self._build_ui()
+        self._elapsed_timer = QTimer(self)
+        self._elapsed_timer.setInterval(1_000)
+        self._elapsed_timer.timeout.connect(self._update_elapsed_display)
+        self._elapsed_timer.start()
         self._build_tray()
         self._load_terminal_history()
         self._populate_dsns()
@@ -401,7 +482,8 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self._build_tables_page())
         self.pages.addWidget(self._build_queue_page())
         self.pages.addWidget(self._build_activity_page())
-        self.pages.addWidget(self._build_reminders_page())
+        self.pages.addWidget(self._build_watch_page())
+        self.pages.addWidget(self._build_alerts_page())
 
         self.main_splitter = QSplitter(Qt.Orientation.Vertical)
         self.main_splitter.setChildrenCollapsible(False)
@@ -440,7 +522,7 @@ class MainWindow(QMainWindow):
         brand_text = QVBoxLayout()
         brand = QLabel("Keeper")
         brand.setObjectName("Brand")
-        sub = QLabel("IMPALA CONTROL ROOM")
+        sub = QLabel("GOBIERNO DE TABLAS")
         sub.setObjectName("BrandSub")
         brand_text.addWidget(brand)
         brand_text.addWidget(sub)
@@ -452,10 +534,11 @@ class MainWindow(QMainWindow):
         section = QLabel("NAVEGACIÓN")
         section.setObjectName("SideSection")
         layout.addWidget(section)
-        self._add_nav(layout, "▦   Tablas", 0)
-        self._add_nav(layout, "≣   Cola", 1)
-        self._add_nav(layout, "◷   Historial", 2)
-        self._add_nav(layout, "◇   Vigilancia", 3)
+        self._add_nav(layout, "Tablas", 0, "tables")
+        self._add_nav(layout, "Cola", 1, "queue")
+        self._add_nav(layout, "Historial", 2, "history")
+        self._add_nav(layout, "Vigilancia", 3, "watch")
+        self._add_nav(layout, "Avisos", 4, "alerts")
 
         layout.addSpacing(10)
         context = QLabel("CONTEXTO IMPALA")
@@ -464,7 +547,7 @@ class MainWindow(QMainWindow):
         owner_label = QLabel("USUARIO")
         owner_label.setObjectName("SideControlLabel")
         layout.addWidget(owner_label)
-        self.owner_combo = QComboBox()
+        self.owner_combo = KeeperComboBox()
         self.owner_combo.setObjectName("SideContextCombo")
         self.owner_combo.setEditable(False)
         self.owner_combo.setToolTip(
@@ -478,7 +561,7 @@ class MainWindow(QMainWindow):
         dsn_label = QLabel("DSN ODBC")
         dsn_label.setObjectName("SideControlLabel")
         layout.addWidget(dsn_label)
-        self.dsn_combo = QComboBox()
+        self.dsn_combo = KeeperComboBox()
         self.dsn_combo.setObjectName("SideContextCombo")
         self.dsn_combo.setToolTip(
             "DSN de Impala activo. Solo puede cambiarse cuando no hay trabajos "
@@ -517,8 +600,10 @@ class MainWindow(QMainWindow):
         status_layout.addWidget(self.last_refresh_label)
         layout.addWidget(status)
 
-        settings = QPushButton("⚙   Configuración")
+        settings = QPushButton("Configuración")
         settings.setProperty("nav", True)
+        settings.setIcon(_navigation_icon("settings"))
+        settings.setIconSize(QSize(21, 21))
         settings.clicked.connect(self.open_settings)
         layout.addWidget(settings)
         version = QLabel(
@@ -546,10 +631,14 @@ class MainWindow(QMainWindow):
         footer.addPermanentWidget(self.footer_execution_state)
         footer.addPermanentWidget(self.footer_execution_progress)
 
-    def _add_nav(self, layout: QVBoxLayout, text: str, index: int) -> None:
+    def _add_nav(
+        self, layout: QVBoxLayout, text: str, index: int, icon_kind: str
+    ) -> None:
         button = QPushButton(text)
         button.setProperty("nav", True)
         button.setProperty("active", index == 0)
+        button.setIcon(_navigation_icon(icon_kind))
+        button.setIconSize(QSize(21, 21))
         button.clicked.connect(lambda checked=False, page=index: self._navigate(page))
         layout.addWidget(button)
         self._nav_buttons.append(button)
@@ -564,7 +653,7 @@ class MainWindow(QMainWindow):
             self._refresh_queue()
         elif index == 2:
             self._refresh_history()
-        elif index == 3:
+        elif index in {3, 4}:
             self._refresh_reminders()
         self._update_queue_progress()
 
@@ -1011,17 +1100,17 @@ class MainWindow(QMainWindow):
         filter_layout = QVBoxLayout(filters)
         filter_layout.setContentsMargins(12, 10, 12, 10)
         first_row = QHBoxLayout()
-        self.history_filter_user = QComboBox()
+        self.history_filter_user = KeeperComboBox()
         self.history_filter_user.addItem("Todos los usuarios", "")
-        self.history_filter_equipment = QComboBox()
+        self.history_filter_equipment = KeeperComboBox()
         self.history_filter_equipment.addItem("Todos los equipos", "")
-        self.history_filter_operation = QComboBox()
+        self.history_filter_operation = KeeperComboBox()
         self.history_filter_operation.addItems(
             ("Todas las operaciones", "Recreación", "Depuración", "Compute stats", "Cambio de dueño")
         )
         for index, value in enumerate(("", "recreate", "purge", "compute_stats", "change_owner")):
             self.history_filter_operation.setItemData(index, value)
-        self.history_filter_status = QComboBox()
+        self.history_filter_status = KeeperComboBox()
         self.history_filter_status.addItems(
             ("Todos los resultados", "Completado", "Fallido", "En ejecución", "Recuperación pendiente", "Revertido")
         )
@@ -1067,7 +1156,7 @@ class MainWindow(QMainWindow):
         self.history_date_to.returnPressed.connect(self._refresh_history)
         layout.addWidget(filters)
 
-        self.history_table = QTableWidget(0, 9)
+        self.history_table = QTableWidget(0, 10)
         self.history_table.setHorizontalHeaderLabels(
             (
                 "",
@@ -1077,6 +1166,7 @@ class MainWindow(QMainWindow):
                 "Proceso",
                 "Tabla",
                 "Estado",
+                "Duración",
                 "Finalización",
                 "Error",
             )
@@ -1098,7 +1188,9 @@ class MainWindow(QMainWindow):
         history_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         self.history_table.setColumnWidth(0, 30)
         history_header.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
-        history_header.setSectionResizeMode(8, QHeaderView.ResizeMode.Stretch)
+        history_header.setSectionResizeMode(7, QHeaderView.ResizeMode.Fixed)
+        self.history_table.setColumnWidth(7, 92)
+        history_header.setSectionResizeMode(9, QHeaderView.ResizeMode.Stretch)
         layout.addWidget(self.history_table, 1)
 
         self.history_detail_frame = QFrame()
@@ -1125,16 +1217,82 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.history_detail_frame)
         return page
 
-    def _build_reminders_page(self) -> QWidget:
+    def _build_watch_page(self) -> QWidget:
         page = QWidget()
         page.setObjectName("Page")
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(28, 22, 28, 18)
+        layout.setContentsMargins(22, 12, 22, 12)
+        layout.setSpacing(7)
         title_row = QHBoxLayout()
         titles = QVBoxLayout()
-        eyebrow = QLabel("KEEPER  /  RISK WINDOWS")
+        eyebrow = QLabel("KEEPER  /  VIGILANCIA")
         eyebrow.setObjectName("TopEyebrow")
-        title = QLabel("Recordatorios de recreación")
+        title = QLabel("Tablas que requieren atención")
+        title.setObjectName("PageTitle")
+        self.watch_policy_label = QLabel()
+        self.watch_policy_label.setObjectName("PageSubtitle")
+        titles.addWidget(eyebrow)
+        titles.addWidget(title)
+        titles.addWidget(self.watch_policy_label)
+        title_row.addLayout(titles)
+        title_row.addStretch(1)
+        configure = QPushButton("Ajustar umbral")
+        configure.clicked.connect(self._edit_risk_window)
+        title_row.addWidget(configure)
+        layout.addLayout(title_row)
+
+        summary = QFrame()
+        summary.setObjectName("WatchSummary")
+        summary_layout = QHBoxLayout(summary)
+        summary_layout.setContentsMargins(15, 8, 12, 8)
+        summary_layout.setSpacing(12)
+        self.watch_summary_count = QLabel("Sin tablas en riesgo")
+        self.watch_summary_count.setObjectName("WatchSummaryCount")
+        self.watch_summary_detail = QLabel("Vigilancia al día")
+        self.watch_summary_detail.setObjectName("WatchSummaryDetail")
+        summary_layout.addWidget(self.watch_summary_count)
+        summary_layout.addWidget(self.watch_summary_detail, 1)
+        self.open_watch_button = QPushButton("Abrir en Tablas")
+        self.open_watch_button.setProperty("primary", True)
+        self.open_watch_button.setEnabled(False)
+        self.open_watch_button.clicked.connect(self._open_watch_tables)
+        summary_layout.addWidget(self.open_watch_button)
+        layout.addWidget(summary)
+
+        self.reminder_table = QTableWidget(0, 5)
+        self.reminder_table.setObjectName("WatchTable")
+        self.reminder_table.setHorizontalHeaderLabels(
+            ("Tabla", "Dueño", "Antigüedad", "Tamaño", "Prioridad")
+        )
+        self.reminder_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.reminder_table.setAlternatingRowColors(True)
+        self.reminder_table.verticalHeader().setVisible(False)
+        self.reminder_table.verticalHeader().setDefaultSectionSize(40)
+        self.reminder_table.setShowGrid(False)
+        self.reminder_table.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        reminder_header = self.reminder_table.horizontalHeader()
+        reminder_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for column in range(1, 5):
+            reminder_header.setSectionResizeMode(
+                column, QHeaderView.ResizeMode.ResizeToContents
+            )
+        layout.addWidget(self.reminder_table, 1)
+        return page
+
+    def _build_alerts_page(self) -> QWidget:
+        page = QWidget()
+        page.setObjectName("Page")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(22, 12, 22, 12)
+        layout.setSpacing(8)
+
+        title_row = QHBoxLayout()
+        titles = QVBoxLayout()
+        eyebrow = QLabel("KEEPER  /  AVISOS")
+        eyebrow.setObjectName("TopEyebrow")
+        title = QLabel("Avisos y recordatorios")
         title.setObjectName("PageTitle")
         self.reminder_policy_label = QLabel()
         self.reminder_policy_label.setObjectName("PageSubtitle")
@@ -1143,7 +1301,7 @@ class MainWindow(QMainWindow):
         titles.addWidget(self.reminder_policy_label)
         title_row.addLayout(titles)
         title_row.addStretch(1)
-        configure = QPushButton("Configurar política")
+        configure = QPushButton("Configurar avisos")
         configure.clicked.connect(self.open_settings)
         title_row.addWidget(configure)
         layout.addLayout(title_row)
@@ -1151,7 +1309,7 @@ class MainWindow(QMainWindow):
         self.reminder_action_banner = QFrame()
         self.reminder_action_banner.setObjectName("ActionableReminder")
         banner_layout = QHBoxLayout(self.reminder_action_banner)
-        banner_layout.setContentsMargins(16, 12, 16, 12)
+        banner_layout.setContentsMargins(16, 10, 16, 10)
         banner_copy = QVBoxLayout()
         banner_title = QLabel("ACCIÓN RECOMENDADA")
         banner_title.setObjectName("ActivityMark")
@@ -1177,20 +1335,19 @@ class MainWindow(QMainWindow):
         watch = QFrame()
         watch.setObjectName("ReminderDeck")
         watch_layout = QHBoxLayout(watch)
-        watch_layout.setContentsMargins(18, 13, 18, 13)
-        watch_title = QLabel("VIGILANCIA ADAPTATIVA")
+        watch_layout.setContentsMargins(16, 10, 16, 10)
+        watch_title = QLabel("PROGRAMACIÓN ACTIVA")
         watch_title.setObjectName("ActivityMark")
         watch_copy = QLabel(
-            "Avisos automáticos al alcanzar la ventana de riesgo y recordatorios "
-            "opcionales por día, fecha o semana. La vigilancia usa todo el catálogo "
-            "del usuario, aunque la tabla visible tenga filtros."
+            "Avisos por umbral y recordatorios opcionales por día, fecha o semana."
         )
         watch_copy.setObjectName("ActivityCopy")
         watch_copy.setWordWrap(True)
         watch_layout.addWidget(watch_title)
-        watch_layout.addSpacing(12)
+        watch_layout.addSpacing(10)
         watch_layout.addWidget(watch_copy, 1)
         layout.addWidget(watch)
+
         self.reminder_schedule_table = QTableWidget(0, 4)
         self.reminder_schedule_table.setObjectName("ReminderScheduleTable")
         self.reminder_schedule_table.setHorizontalHeaderLabels(
@@ -1207,8 +1364,6 @@ class MainWindow(QMainWindow):
         self.reminder_schedule_table.setAlternatingRowColors(True)
         self.reminder_schedule_table.setShowGrid(False)
         self.reminder_schedule_table.setWordWrap(True)
-        self.reminder_schedule_table.setMinimumHeight(170)
-        self.reminder_schedule_table.setMaximumHeight(230)
         self.reminder_schedule_table.setHorizontalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         )
@@ -1217,29 +1372,7 @@ class MainWindow(QMainWindow):
         schedule_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         schedule_header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         schedule_header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        layout.addWidget(self.reminder_schedule_table)
-        candidates_label = QLabel("TABLAS QUE REQUIEREN ATENCIÓN SEGÚN LAS REGLAS")
-        candidates_label.setObjectName("TopEyebrow")
-        layout.addWidget(candidates_label)
-        self.reminder_table = QTableWidget(0, 5)
-        self.reminder_table.setHorizontalHeaderLabels(
-            ("Tabla", "Dueño", "Antigüedad", "Tamaño", "Prioridad")
-        )
-        self.reminder_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.reminder_table.setAlternatingRowColors(True)
-        self.reminder_table.verticalHeader().setVisible(False)
-        self.reminder_table.verticalHeader().setDefaultSectionSize(40)
-        self.reminder_table.setShowGrid(False)
-        self.reminder_table.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
-        reminder_header = self.reminder_table.horizontalHeader()
-        reminder_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for column in range(1, 5):
-            reminder_header.setSectionResizeMode(
-                column, QHeaderView.ResizeMode.ResizeToContents
-            )
-        layout.addWidget(self.reminder_table, 1)
+        layout.addWidget(self.reminder_schedule_table, 1)
         return page
 
     def _build_terminal(self) -> QWidget:
@@ -1257,7 +1390,7 @@ class MainWindow(QMainWindow):
         title.setObjectName("TerminalTitle")
         title.setToolTip("Terminal de ejecución auditable")
         header_layout.addWidget(title)
-        self.terminal_level_filter = QComboBox()
+        self.terminal_level_filter = KeeperComboBox(dark_popup=True)
         self.terminal_level_filter.view().setObjectName("TerminalLevelPopup")
         self.terminal_level_filter.view().setStyleSheet(
             "QAbstractItemView { background:#0B1927; color:#E5EFF4; "
@@ -1354,17 +1487,24 @@ class MainWindow(QMainWindow):
         self.table_progress_label.setMinimumWidth(260)
         self.table_progress_label.setObjectName("ProgressLabel")
         progress_layout.addWidget(self.table_progress_label, 1)
+        self.elapsed_time_label = QLabel("TRANSCURRIDO  00:00:00")
+        self.elapsed_time_label.setObjectName("ElapsedTimeLabel")
+        self.elapsed_time_label.setMinimumWidth(158)
+        self.elapsed_time_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        progress_layout.addWidget(self.elapsed_time_label)
         self.table_progress = QProgressBar()
-        self.table_progress.setFixedWidth(125)
+        self.table_progress.setObjectName("TerminalTableProgress")
+        self.table_progress.setFixedSize(160, 26)
         self.table_progress.setRange(0, 1)
         self.table_progress.setValue(0)
-        self.table_progress.setFormat("TABLA · %p%")
+        self.table_progress.setFormat("TABLA   %p%")
         progress_layout.addWidget(self.table_progress)
         self.batch_progress = QProgressBar()
-        self.batch_progress.setFixedWidth(220)
+        self.batch_progress.setObjectName("TerminalBatchProgress")
+        self.batch_progress.setFixedSize(250, 26)
         self.batch_progress.setRange(0, 1)
         self.batch_progress.setValue(0)
-        self.batch_progress.setFormat("LOTE · %v / %m · %p%")
+        self.batch_progress.setFormat("LOTE   %v/%m   %p%")
         progress_layout.addWidget(self.batch_progress)
         layout.addWidget(progress_row)
         self.execution_timeline = ExecutionTimeline()
@@ -2474,11 +2614,13 @@ class MainWindow(QMainWindow):
         active_count = len(self._queue_workers) + (1 if self._busy else 0)
         pending_count = self.operation_queue.counts().get("pending", 0)
         if active_count:
+            elapsed = self._current_elapsed_seconds()
             self.footer_execution_state.setText(
-                "●  EJECUTANDO · {} ACTIVO{}{}".format(
+                "●  EJECUTANDO · {} ACTIVO{}{} · {}".format(
                     active_count,
                     "S" if active_count != 1 else "",
                     " · {} EN COLA".format(pending_count) if pending_count else "",
+                    self._format_duration(elapsed),
                 )
             )
             self.footer_execution_state.setProperty("state", "running")
@@ -2508,6 +2650,39 @@ class MainWindow(QMainWindow):
             self.footer_execution_progress.setValue(1)
         self.footer_execution_state.style().unpolish(self.footer_execution_state)
         self.footer_execution_state.style().polish(self.footer_execution_state)
+
+    def _current_elapsed_seconds(self) -> float:
+        starts = []
+        for item in self.operation_queue.snapshot():
+            if item.status not in {"running", "canceling"} or not item.started_at:
+                continue
+            try:
+                started = datetime.fromisoformat(item.started_at)
+            except ValueError:
+                continue
+            if started.tzinfo is not None:
+                started = started.astimezone().replace(tzinfo=None)
+            starts.append(started)
+        if self._busy and self._busy_started_at is not None:
+            starts.append(self._busy_started_at)
+        if not starts:
+            return 0.0
+        return max(0.0, (datetime.now() - min(starts)).total_seconds())
+
+    def _update_elapsed_display(self) -> None:
+        elapsed = self._current_elapsed_seconds()
+        active = self._busy or bool(self._queue_workers)
+        if hasattr(self, "elapsed_time_label"):
+            self.elapsed_time_label.setText(
+                "TRANSCURRIDO  {}".format(self._format_duration(elapsed))
+                if active
+                else "TRANSCURRIDO  00:00:00"
+            )
+            if bool(self.elapsed_time_label.property("active")) != active:
+                self.elapsed_time_label.setProperty("active", active)
+                self.elapsed_time_label.style().unpolish(self.elapsed_time_label)
+                self.elapsed_time_label.style().polish(self.elapsed_time_label)
+        self._update_execution_footer()
 
     def _start_recovery(self, automatic: bool = False) -> None:
         recoveries = self.runtime.pending_recoveries(automatic_only=automatic)
@@ -2759,6 +2934,10 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, self._dispatch_queue)
 
     def _set_busy(self, busy: bool) -> None:
+        if busy and not self._busy:
+            self._busy_started_at = datetime.now()
+        elif not busy:
+            self._busy_started_at = None
         self._busy = busy
         self.refresh_button.setEnabled(not busy)
         self.owner_combo.setEnabled(not busy)
@@ -3158,6 +3337,7 @@ class MainWindow(QMainWindow):
                     "failed": "fallido",
                     "running": "en ejecución",
                 }.get(job["status"], job["status"]),
+                self._format_duration(float(job.get("duration_seconds") or 0.0)),
                 self._short_datetime(job["finished_at"] or ""),
                 job["error"] or "",
             )
@@ -3293,6 +3473,7 @@ class MainWindow(QMainWindow):
             self._close_history_detail()
             return
         self._close_history_detail()
+        job = self.runtime.journal.get_job(job_id) or {}
         logs = self.runtime.journal.logs_for_job(job_id)
         lines = []
         for log in logs:
@@ -3319,7 +3500,11 @@ class MainWindow(QMainWindow):
                 )
         self._history_detail_job_id = job_id
         self.history_detail_title.setText(
-            "TRABAJO #{}  ·  {} EVENTO(S)".format(job_id[:8].upper(), len(logs))
+            "TRABAJO #{}  ·  DURACIÓN {}  ·  {} EVENTO(S)".format(
+                job_id[:8].upper(),
+                self._format_duration(float(job.get("duration_seconds") or 0.0)),
+                len(logs),
+            )
         )
         self.history_detail_log.setPlainText(
             "\n".join(lines) if lines else "Este trabajo no tiene eventos registrados."
@@ -3341,6 +3526,31 @@ class MainWindow(QMainWindow):
             self.runtime.settings.risk_window_end_day,
         )
         risks = evaluator.candidates(self._owner_entries())
+        start_day = self.runtime.settings.risk_window_start_day
+        end_day = self.runtime.settings.risk_window_end_day
+        soon = sum(1 for risk in risks if 10 <= risk.entry.age_days < start_day)
+        urgent = sum(
+            1 for risk in risks if start_day <= risk.entry.age_days <= end_day
+        )
+        critical = sum(1 for risk in risks if risk.entry.age_days > end_day)
+        self._watch_table_names = [risk.entry.table_name for risk in risks]
+        self.open_watch_button.setEnabled(bool(risks))
+        self.watch_policy_label.setText(
+            "Usuario {} · ventana de riesgo {}–{} días · catálogo completo".format(
+                self._active_owner, start_day, end_day
+            )
+        )
+        self.watch_summary_count.setText(
+            "{} tabla(s) requieren atención".format(len(risks))
+            if risks
+            else "Sin tablas que requieran atención"
+        )
+        watch_bands = []
+        if start_day > 10:
+            watch_bands.append("10–{} días: {}".format(start_day - 1, soon))
+        watch_bands.append("{}–{} días: {}".format(start_day, end_day, urgent))
+        watch_bands.append("{}+ días: {}".format(end_day + 1, critical))
+        self.watch_summary_detail.setText("  ·  ".join(watch_bands))
         policy_state = ""
         if settings.muted_until_date == datetime.now().date().isoformat():
             policy_state = " · silenciados por hoy"
@@ -3428,7 +3638,28 @@ class MainWindow(QMainWindow):
     def _open_reminder_center(self) -> None:
         self._restore_window()
         if self._active_reminder_tables:
-            self._navigate(3)
+            self._navigate(4)
+
+    def _open_watch_tables(self) -> None:
+        tables = set(self._watch_table_names)
+        if not tables:
+            self.statusBar().showMessage("No hay tablas que requieran atención", 4000)
+            return
+        self._restore_window()
+        self._navigate(0)
+        self.search.clear()
+        first_row = -1
+        self.table.blockSignals(True)
+        for row in range(self.table.rowCount()):
+            is_risk = self.table.item(row, 1).text() in tables
+            self._set_selection_checked(self.table.item(row, 0), is_risk)
+            if is_risk and first_row < 0:
+                first_row = row
+        self.table.blockSignals(False)
+        self._selection_changed()
+        if first_row >= 0:
+            self.table.setCurrentCell(first_row, 1)
+            self.table.scrollToItem(self.table.item(first_row, 1))
 
     def _open_risky_tables(self) -> None:
         tables = set(self._active_reminder_tables)
@@ -3526,6 +3757,15 @@ class MainWindow(QMainWindow):
             return ""
         return value.replace("T", " ")[:19]
 
+    @staticmethod
+    def _format_duration(seconds: float) -> str:
+        value = max(0, int(seconds))
+        days, remainder = divmod(value, 86_400)
+        hours, remainder = divmod(remainder, 3_600)
+        minutes, secs = divmod(remainder, 60)
+        clock = "{:02d}:{:02d}:{:02d}".format(hours, minutes, secs)
+        return "{} d {}".format(days, clock) if days else clock
+
     def _refresh_mode_status(self) -> None:
         if self.runtime.settings.impala_ready:
             dsn = self.runtime.settings.impala.dsn
@@ -3576,6 +3816,8 @@ class MainWindow(QMainWindow):
         dialog = SettingsDialog(
             self.runtime.settings,
             available_dsns=self.runtime.impala_dsns,
+            catalog_test_callback=self.runtime.test_catalog_source,
+            catalog_owner=self._active_owner,
             parent=self,
         )
         if dialog.exec() != QDialog.DialogCode.Accepted:

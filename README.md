@@ -122,7 +122,8 @@ muestra desde la aplicacion y conserva la versión y fecha indicadas al compilar
   recreación, conserva la original y deja la copia parcial disponible solo para recuperación manual;
 - vista previa de recreación con estrategia prevista por tabla, volumen de origen, pico de espacio
   temporal, calidad elegida y concurrencia efectiva antes de confirmar;
-- timeline adaptativo con las etapas reales de recreación, estadísticas, depuración, cambio de dueño, sincronización y recuperación; progreso por tabla y progreso general;
+- timeline adaptativo con las etapas reales de recreación, estadísticas, depuración, cambio de dueño, sincronización y recuperación; progreso por tabla, progreso general y tiempo transcurrido en vivo;
+- historial auditable con duración total acumulada por trabajo, incluida la continuidad después de una recuperación;
 - terminal alineada y filtrable por nivel, busqueda, SQL/detalles opcionales, copia y descarga;
 - modo de terminal a pantalla completa mediante el boton **Expandir** o `F11`, restaurable con
   el mismo boton, `F11` o `Esc`;
@@ -133,6 +134,9 @@ muestra desde la aplicacion y conserva la versión y fecha indicadas al compilar
 - actualizaciones automáticas del catálogo a las 10:00 y 15:00 de forma predeterminada, con
   horarios editables por el usuario y reintento cuando la carga central todavía no está lista;
 - ventana de riesgo configurable y tarjetas de volumen total y volumen seleccionado;
+- temas persistentes **Oscuro operativo** y **Claro ejecutivo**, seleccionables desde
+  Configuración > General; ambos fijan colores propios para no depender del tema administrado
+  de Windows y conservan la terminal oscura de alto contraste;
 - splash y bandeja del sistema con accesos a los recordatorios activos.
 
 ## Validacion minima

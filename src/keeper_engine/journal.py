@@ -14,6 +14,21 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _elapsed_seconds(started_at: Optional[str], finished_at: str) -> float:
+    if not started_at:
+        return 0.0
+    try:
+        started = datetime.fromisoformat(started_at)
+        finished = datetime.fromisoformat(finished_at)
+    except (TypeError, ValueError):
+        return 0.0
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=timezone.utc)
+    if finished.tzinfo is None:
+        finished = finished.replace(tzinfo=timezone.utc)
+    return max(0.0, (finished - started).total_seconds())
+
+
 class JobJournal:
     """Durable execution journal used by the terminal and recovery screens."""
 
@@ -43,6 +58,7 @@ class JobJournal:
                     created_at TEXT NOT NULL,
                     started_at TEXT,
                     finished_at TEXT,
+                    duration_seconds REAL NOT NULL DEFAULT 0,
                     error TEXT
                 );
 
@@ -113,6 +129,21 @@ class JobJournal:
             if "computer_name" not in job_columns:
                 connection.execute(
                     "ALTER TABLE jobs ADD COLUMN computer_name TEXT NOT NULL DEFAULT ''"
+                )
+            if "duration_seconds" not in job_columns:
+                connection.execute(
+                    "ALTER TABLE jobs ADD COLUMN duration_seconds REAL NOT NULL DEFAULT 0"
+                )
+                rows = connection.execute(
+                    "SELECT id, started_at, finished_at FROM jobs "
+                    "WHERE started_at IS NOT NULL AND finished_at IS NOT NULL"
+                ).fetchall()
+                connection.executemany(
+                    "UPDATE jobs SET duration_seconds=? WHERE id=?",
+                    (
+                        (_elapsed_seconds(row[1], row[2]), row[0])
+                        for row in rows
+                    ),
                 )
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_jobs_filters "
@@ -212,10 +243,21 @@ class JobJournal:
         status: Optional[JobStatus] = None,
     ) -> None:
         final_status = status or (JobStatus.FAILED if error else JobStatus.SUCCEEDED)
+        finished_at = _now()
         with self._lock, self._connect() as connection:
+            row = connection.execute(
+                "SELECT status, started_at, duration_seconds FROM jobs WHERE id=?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                return
+            accumulated = float(row[2] or 0.0)
+            if row[0] == JobStatus.RUNNING.value:
+                accumulated += _elapsed_seconds(row[1], finished_at)
             connection.execute(
-                "UPDATE jobs SET status=?, finished_at=?, error=? WHERE id=?",
-                (final_status.value, _now(), error, job_id),
+                "UPDATE jobs SET status=?, finished_at=?, duration_seconds=?, error=? "
+                "WHERE id=?",
+                (final_status.value, finished_at, accumulated, error, job_id),
             )
 
     def resume_job(self, job_id: str) -> None:
@@ -468,15 +510,26 @@ class JobJournal:
         return [dict(row) for row in rows]
 
     def mark_running_as_interrupted(self) -> int:
+        finished_at = _now()
         with self._lock, self._connect() as connection:
-            cursor = connection.execute(
-                """
-                UPDATE jobs SET status=?, finished_at=?
-                WHERE status=?
-                """,
-                (JobStatus.INTERRUPTED.value, _now(), JobStatus.RUNNING.value),
+            rows = connection.execute(
+                "SELECT id, started_at, duration_seconds FROM jobs WHERE status=?",
+                (JobStatus.RUNNING.value,),
+            ).fetchall()
+            connection.executemany(
+                "UPDATE jobs SET status=?, finished_at=?, duration_seconds=? WHERE id=?",
+                (
+                    (
+                        JobStatus.INTERRUPTED.value,
+                        finished_at,
+                        float(row[2] or 0.0)
+                        + _elapsed_seconds(row[1], finished_at),
+                        row[0],
+                    )
+                    for row in rows
+                ),
             )
-            return cursor.rowcount
+            return len(rows)
 
     def logs_for_job(self, job_id: str) -> list[dict[str, Any]]:
         with self._connect() as connection:
@@ -542,7 +595,7 @@ class JobJournal:
             connection.row_factory = sqlite3.Row
             rows = connection.execute(
                 "SELECT id, operation, table_name, actor_user, computer_name, "
-                "status, created_at, started_at, finished_at, error "
+                "status, created_at, started_at, finished_at, duration_seconds, error "
                 "FROM jobs{} ORDER BY created_at DESC LIMIT ?".format(where),
                 tuple(parameters),
             ).fetchall()
