@@ -90,6 +90,7 @@ def classify_impala_failure(raw_error: str) -> FailureKind:
             "communication link failure",
             "connection refused",
             "connection reset",
+            "could not refill buffer",
             "could not connect",
             "server is unavailable",
             "unexpected response received from server",
@@ -195,8 +196,9 @@ def operation_failure_message(
         if operation == "recreate":
             message = (
                 "Se perdió la conexión durante {} de {}. Keeper conservó los activos y dejó "
-                "el trabajo pausado para recuperación segura. No lo ejecute manualmente otra "
-                "vez; Keeper intentará reanudarlo al recuperar la conexión."
+                "el trabajo pausado en su último punto seguro. Pulse Recrear sobre la misma "
+                "tabla o Reintentar en Cola: Keeper continuará el mismo trabajo, sin crear "
+                "otro código ni duplicar la copia."
             ).format(label, table_name)
         else:
             message = (

@@ -156,8 +156,6 @@ class OperationQueue:
                 return None
             if job_id:
                 item.job_id = job_id
-            if timeline_key and timeline_stage_total(timeline_key):
-                item.operation = timeline_key
             if stage_current:
                 item.stage_current = max(item.stage_current, stage_current)
             if stage_total:

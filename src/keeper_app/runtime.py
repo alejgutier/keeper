@@ -215,6 +215,20 @@ class KeeperRuntime:
             include_manual=not automatic_only
         )
 
+    def pending_recovery_for_table(
+        self,
+        table_name: str,
+    ) -> Optional[Dict[str, Any]]:
+        key = table_name.strip().casefold()
+        return next(
+            (
+                recovery
+                for recovery in self.pending_recoveries()
+                if str(recovery.get("table_name") or "").casefold() == key
+            ),
+            None,
+        )
+
     def recover_recreations(
         self,
         event_sink: Optional[Callable] = None,
@@ -334,7 +348,10 @@ class KeeperRuntime:
         table = QualifiedTable.parse(entry.table_name)
         engine = self._engine(entry, event_sink, cancellation_token)
         with engine.executor.session():
+            pending_recovery = self.pending_recovery_for_table(entry.table_name)
             if operation == "recreate":
+                if pending_recovery:
+                    return engine.recover_recreation(str(pending_recovery["id"]))
                 return engine.recreate(
                     RecreateRequest(
                         table=table,
@@ -348,6 +365,15 @@ class KeeperRuntime:
                         estimated_size_gb=float(entry.size_gb or 0.0),
                     )
                 )
+            discard_jobs = options.get("_discard_recovery_jobs") or {}
+            discard_job_id = discard_jobs.get(entry.table_name.casefold())
+            if pending_recovery:
+                if str(discard_job_id or "") != str(pending_recovery["id"]):
+                    raise RuntimeError(
+                        "La tabla tiene una recreación pendiente. Reanúdela con el botón "
+                        "Recrear o autorice el cierre seguro de la temporal incompleta."
+                    )
+                engine.abandon_recreation(str(pending_recovery["id"]))
             if operation == "purge":
                 return engine.purge(PurgeRequest(table, confirmation=table.display))
             if operation == "stats_full":

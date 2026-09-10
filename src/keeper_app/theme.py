@@ -424,6 +424,40 @@ QPushButton[conflict="true"]:hover { background: #4A3078; }
     background: #FFFFFF;
     border: none;
 }
+#CatalogSyncState {
+    background: #0B1D2C;
+    border: none;
+}
+#CatalogSyncMark {
+    color: #EAFBFF;
+    background: #123F52;
+    border: 1px solid #31D7F4;
+    border-radius: 15px;
+}
+#CatalogSyncTitle {
+    color: #F2FBFD;
+    font-size: 19px;
+    font-weight: 850;
+}
+#CatalogSyncContext {
+    color: #71E5F7;
+    font-family: "Cascadia Mono", "Consolas";
+    font-size: 11px;
+    font-weight: 800;
+}
+#CatalogSyncDetail {
+    color: #A9BAC5;
+    font-size: 11px;
+}
+#CatalogSyncProgress {
+    background: #132F42;
+    border: 1px solid #285069;
+    border-radius: 4px;
+}
+#CatalogSyncProgress::chunk {
+    background: #31D7F4;
+    border-radius: 3px;
+}
 #CatalogEmptyMark {
     color: #07131F;
     background: #31D7F4;

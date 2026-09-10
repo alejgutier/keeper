@@ -310,6 +310,138 @@ class MaintenanceEngine:
         self._complete_recreation(job_id, request, assets)
         return job_id
 
+    def abandon_recreation(self, job_id: str) -> str:
+        """Close a pre-cutover recovery without touching the productive table.
+
+        This is intentionally limited to states where the original table has not
+        been renamed.  It gives the desktop app a safe way to run a different
+        operation after a failed staging/copy attempt, while preserving the more
+        conservative recovery path once cutover has started.
+        """
+
+        if not self.journal:
+            raise RecoveryRequiredError(
+                "Descartar un intento requiere una bitácora persistente"
+            )
+        job = self.journal.get_job(job_id)
+        recovery = self.journal.recreation_for_job(job_id)
+        if not job or not recovery or job["operation"] != Operation.RECREATE.value:
+            raise RecoveryRequiredError("No existe un plan de recreación recuperable")
+        safe_states = {
+            RecreateState.PLANNED.value,
+            RecreateState.STAGING.value,
+            RecreateState.STAGED.value,
+        }
+        if recovery["state"] not in safe_states:
+            raise RecoveryRequiredError(
+                "La recreación ya alcanzó el intercambio productivo; debe reanudarse "
+                "para confirmar o restaurar la tabla"
+            )
+
+        request = self._request_from_mapping(job["request"])
+        assets = RecreateAssets(
+            QualifiedTable.parse(recovery["original_table"]),
+            QualifiedTable.parse(recovery["working_table"]),
+            QualifiedTable.parse(recovery["backup_table"]),
+            QualifiedTable.parse(recovery["quarantine_table"]),
+        )
+        self._job_timelines[job_id] = "recreate"
+        self._emit(
+            job_id,
+            request.table,
+            "discard_incomplete_working",
+            "WARNING",
+            "Cerrando la recreación pausada antes de ejecutar otra operación",
+        )
+        lock_acquired = False
+        release_lock = False
+        try:
+            with self._table_lock(request.table):
+                self._acquire_distributed_lock(job_id, request.table)
+                lock_acquired = True
+                present = self._observe_assets(assets, fresh=True)
+                if (
+                    "original" not in present
+                    or "backup" in present
+                    or "quarantine" in present
+                ):
+                    self._manual_review(
+                        job_id,
+                        "Keeper no descarta el intento porque el estado de los nombres "
+                        "indica que el intercambio pudo haber comenzado",
+                    )
+
+                if "working" in present:
+                    step = "discard_incomplete_working"
+                    sql = "DROP TABLE {} PURGE".format(assets.working.sql)
+                    self.journal.start_step(job_id, step, sql)
+                    self._emit(
+                        job_id,
+                        request.table,
+                        step,
+                        "INFO",
+                        "Eliminando únicamente la tabla temporal incompleta",
+                        {"sql": sql, "working_table": assets.working.display},
+                    )
+                    execution_error: Optional[Exception] = None
+                    try:
+                        self.executor.execute(sql)
+                    except Exception as error:
+                        execution_error = error
+                    try:
+                        present = self._observe_assets(assets, fresh=True)
+                        if "working" in present:
+                            if execution_error:
+                                raise execution_error
+                            raise RecoveryRequiredError(
+                                "Impala todavía publica la tabla temporal incompleta"
+                            )
+                    except Exception as error:
+                        self.journal.finish_step(job_id, step, str(error))
+                        self._emit(job_id, request.table, step, "ERROR", str(error))
+                        raise
+                    self.journal.finish_step(job_id, step)
+                    self._emit(
+                        job_id,
+                        request.table,
+                        step,
+                        "WARNING" if execution_error else "SUCCESS",
+                        "Tabla temporal incompleta eliminada; la productiva permaneció intacta",
+                    )
+
+                reason = (
+                    "Intento previo descartado antes del intercambio; "
+                    "la tabla productiva permaneció intacta"
+                )
+                self._record_recreate_state(
+                    job_id,
+                    RecreateState.ABORTED,
+                    error=reason,
+                )
+                self.journal.finish_job(
+                    job_id,
+                    reason,
+                    status=JobStatus.FAILED,
+                )
+                release_lock = True
+                self._emit(
+                    job_id,
+                    request.table,
+                    "discard_complete",
+                    "SUCCESS",
+                    "Recuperación anterior cerrada de forma segura",
+                )
+        finally:
+            heartbeat_stopped = self._stop_distributed_lock_heartbeat()
+            if lock_acquired and release_lock:
+                if not heartbeat_stopped:
+                    raise TableLockedError(
+                        "El intento se cerró, pero no fue posible detener la señal de "
+                        "vida del candado"
+                    )
+                self._release_distributed_lock(job_id, request.table)
+        return job_id
+
     def cleanup_recreation_backup(self, job_id: str) -> str:
         if not self.journal:
             raise RecoveryRequiredError("La limpieza requiere una bitácora persistente")

@@ -524,6 +524,7 @@ class MainWindow(QMainWindow):
         self._active_owner = self.runtime.pc_username
         self._sync_owner = self._active_owner
         self._sync_is_manual = False
+        self._catalog_sync_in_progress = False
         self._terminal_expanded = False
         self._terminal_splitter_sizes: List[int] = []
         self._terminal_previous_window_state = Qt.WindowState.WindowNoState
@@ -685,6 +686,7 @@ class MainWindow(QMainWindow):
         self.refresh_button.clicked.connect(
             lambda checked=False: self.refresh_catalog(manual=True)
         )
+        layout.addSpacing(7)
         layout.addWidget(self.refresh_button)
         layout.addStretch(1)
 
@@ -891,14 +893,16 @@ class MainWindow(QMainWindow):
         header_view = self.table.horizontalHeader()
         header_view.setMinimumSectionSize(40)
         compact_widths = {
-            0: 42,
+            0: 40,
             2: 84,
-            3: 62,
-            4: 72,
-            5: 62,
-            6: 76,
-            7: 112,
-            8: 112,
+            # Reserve enough room for the operational extremes without taking
+            # meaningful space away from the full Impala identifier.
+            3: 82,   # 9999 días
+            4: 96,   # 9999.00 GB
+            5: 48,   # Sí / No
+            6: 88,   # Pendientes
+            7: 96,   # ● Saludable
+            8: 98,   # Sin cambios
         }
         for column, width in compact_widths.items():
             header_view.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
@@ -971,6 +975,8 @@ class MainWindow(QMainWindow):
         self.catalog_stack.addWidget(self.table)
         self.catalog_empty_state = self._build_catalog_empty_state()
         self.catalog_stack.addWidget(self.catalog_empty_state)
+        self.catalog_sync_state = self._build_catalog_sync_state()
+        self.catalog_stack.addWidget(self.catalog_sync_state)
         table_layout.addWidget(self.catalog_stack, 1)
         command_bar = QFrame()
         command_bar.setObjectName("CommandBar")
@@ -1050,6 +1056,50 @@ class MainWindow(QMainWindow):
         layout.addWidget(
             self.catalog_empty_retry, 0, Qt.AlignmentFlag.AlignHCenter
         )
+        layout.addStretch(1)
+        return state
+
+    def _build_catalog_sync_state(self) -> QWidget:
+        state = QFrame()
+        state.setObjectName("CatalogSyncState")
+        layout = QVBoxLayout(state)
+        layout.setContentsMargins(28, 22, 28, 22)
+        layout.setSpacing(9)
+        layout.addStretch(1)
+
+        mark = QLabel()
+        mark.setObjectName("CatalogSyncMark")
+        mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        mark.setFixedSize(54, 54)
+        mark.setPixmap(_operation_icon("sync", "#EAFBFF", 42).pixmap(42, 42))
+        layout.addWidget(mark, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        title = QLabel("Sincronizando con Impala")
+        title.setObjectName("CatalogSyncTitle")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(title)
+
+        self.catalog_sync_context = QLabel()
+        self.catalog_sync_context.setObjectName("CatalogSyncContext")
+        self.catalog_sync_context.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.catalog_sync_context)
+
+        detail = QLabel(
+            "Keeper está consultando la carga central y validando su origen. "
+            "La lista aparecerá solamente cuando finalice la sincronización."
+        )
+        detail.setObjectName("CatalogSyncDetail")
+        detail.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        detail.setWordWrap(True)
+        detail.setMaximumWidth(620)
+        layout.addWidget(detail, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        progress = QProgressBar()
+        progress.setObjectName("CatalogSyncProgress")
+        progress.setRange(0, 0)
+        progress.setTextVisible(False)
+        progress.setFixedSize(380, 9)
+        layout.addWidget(progress, 0, Qt.AlignmentFlag.AlignHCenter)
         layout.addStretch(1)
         return state
 
@@ -2021,6 +2071,11 @@ class MainWindow(QMainWindow):
         dsn = self.runtime.settings.impala.dsn.strip()
         if not dsn:
             return "no_dsn", {}
+        if (
+            self._catalog_sync_in_progress
+            and scoped_owner.casefold() == self._sync_owner.casefold()
+        ):
+            return "syncing", {}
         refresh = self.runtime.catalog.last_refresh(scoped_owner) or {}
         if not refresh:
             return "unverified", refresh
@@ -2070,6 +2125,16 @@ class MainWindow(QMainWindow):
         self.catalog_empty_title.setText(title)
         self.catalog_empty_detail.setText(detail)
         self.catalog_stack.setCurrentWidget(self.catalog_empty_state)
+
+    def _show_catalog_syncing_state(self, owner: Optional[str] = None) -> None:
+        if not hasattr(self, "catalog_stack"):
+            return
+        dsn = self.runtime.settings.impala.dsn.strip() or "sin configurar"
+        scoped_owner = (owner or self._sync_owner or self._active_owner).strip()
+        self.catalog_sync_context.setText(
+            "DSN ODBC · {}    |    USUARIO · {}".format(dsn, scoped_owner)
+        )
+        self.catalog_stack.setCurrentWidget(self.catalog_sync_state)
 
     def _owner_selected(self, index: int) -> None:
         selected = str(self.owner_combo.itemData(index) or "").strip()
@@ -2148,6 +2213,9 @@ class MainWindow(QMainWindow):
         if source_state == "ready":
             self.catalog_stack.setCurrentWidget(self.table)
             entries = self._visible_entries()
+        elif source_state == "syncing":
+            self._show_catalog_syncing_state()
+            entries = []
         else:
             self._show_catalog_source_state(source_state)
             entries = []
@@ -2538,37 +2606,103 @@ class MainWindow(QMainWindow):
     ) -> None:
         if not entries:
             return
-        protected_tables = {
-            str(recovery.get("table_name") or "").casefold()
+        options = dict(options or {})
+        recoveries = {
+            str(recovery.get("table_name") or "").casefold(): recovery
             for recovery in self.runtime.pending_recoveries()
         }
-        protected_tables.update(self._recovery_table_names)
-        blocked = [
+        active_recoveries = set(self._recovery_table_names)
+        active_blocked = [
             entry.table_name
             for entry in entries
-            if entry.table_name.casefold() in protected_tables
+            if entry.table_name.casefold() in active_recoveries
         ]
-        if blocked:
+        if active_blocked:
             entries = [
                 entry
                 for entry in entries
-                if entry.table_name.casefold() not in protected_tables
+                if entry.table_name.casefold() not in active_recoveries
             ]
             self._append_terminal(
                 "WARNING",
                 "Cola",
-                "{} tabla(s) no se agregaron: tienen una recuperación activa o pendiente".format(
-                    len(blocked)
+                "{} tabla(s) no se agregaron porque su recuperación está ejecutándose ahora".format(
+                    len(active_blocked)
                 ),
-                details={"tables": blocked},
+                details={"tables": active_blocked},
             )
         if not entries:
             QMessageBox.information(
                 self,
                 "Keeper · Recuperación en curso",
-                "La tabla seleccionada ya pertenece a una recreación recuperable. "
-                "Keeper terminará ese mismo trabajo y no iniciará otro código de ejecución.",
+                "La recuperación de la tabla seleccionada ya se está ejecutando. "
+                "Puede seguir su avance en la terminal.",
             )
+            return
+
+        pending_entries = [
+            entry for entry in entries if entry.table_name.casefold() in recoveries
+        ]
+        if operation == "recreate" and pending_entries:
+            self._append_terminal(
+                "INFO",
+                "Recovery",
+                "{} recreación(es) pausada(s) continuarán desde su último punto seguro; "
+                "no se creará un trabajo duplicado".format(len(pending_entries)),
+                details={"tables": [entry.table_name for entry in pending_entries]},
+            )
+        elif pending_entries:
+            disposable_states = {"planned", "staging", "staged"}
+            disposable = [
+                entry
+                for entry in pending_entries
+                if str(recoveries[entry.table_name.casefold()].get("state") or "")
+                in disposable_states
+            ]
+            requires_recovery = [
+                entry for entry in pending_entries if entry not in disposable
+            ]
+            if requires_recovery:
+                entries = [entry for entry in entries if entry not in requires_recovery]
+                QMessageBox.warning(
+                    self,
+                    "Keeper · Recuperación necesaria",
+                    "{} tabla(s) alcanzaron o pudieron alcanzar el intercambio productivo. "
+                    "Por seguridad, primero selecciónelas y pulse Recrear: Keeper continuará "
+                    "el mismo trabajo hasta confirmar o restaurar la tabla.".format(
+                        len(requires_recovery)
+                    ),
+                )
+            disposable = [entry for entry in disposable if entry in entries]
+            if disposable:
+                action_labels = {
+                    "stats_full": "Compute stats",
+                    "stats_incremental": "Compute incremental stats",
+                    "purge": "Depurar",
+                    "change_owner": "Cambiar dueño",
+                }
+                response = QMessageBox.question(
+                    self,
+                    "Keeper · Cerrar intento incompleto",
+                    "{} tabla(s) tienen una recreación pausada antes del intercambio. "
+                    "La tabla productiva sigue intacta.\n\nPara ejecutar {}, Keeper eliminará "
+                    "únicamente la temporal incompleta, cerrará la recuperación anterior y "
+                    "continuará con la operación solicitada. ¿Desea continuar?".format(
+                        len(disposable), action_labels.get(operation, "la operación")
+                    ),
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if response != QMessageBox.StandardButton.Yes:
+                    entries = [entry for entry in entries if entry not in disposable]
+                else:
+                    options["_discard_recovery_jobs"] = {
+                        entry.table_name.casefold(): str(
+                            recoveries[entry.table_name.casefold()]["id"]
+                        )
+                        for entry in disposable
+                    }
+        if not entries:
             return
         queued = self.operation_queue.enqueue(operation, entries, options)
         if not queued.items:
@@ -2686,13 +2820,25 @@ class MainWindow(QMainWindow):
             job_id=item.job_id,
             details={"trace": trace},
         )
-        self.statusBar().showMessage(
-            "Trabajo fallido · disponible para reintento en Cola", 8000
-        )
+        if item.operation == "recreate":
+            status_message = (
+                "Recreación pausada · pulse Recrear o Reintentar; "
+                "Keeper continuará el mismo trabajo"
+            )
+            tray_message = (
+                "{} quedó en un punto seguro. Pulse Recrear sobre la tabla o "
+                "Reintentar en Cola para continuar."
+            ).format(item.entry.table_name)
+        else:
+            status_message = "Trabajo fallido · disponible para reintento en Cola"
+            tray_message = "{} puede reintentarse desde la cola.".format(
+                item.entry.table_name
+            )
+        self.statusBar().showMessage(status_message, 10000)
         if self.tray.isVisible():
             self.tray.showMessage(
                 "Keeper · Trabajo con error",
-                "{} puede reintentarse desde la cola.".format(item.entry.table_name),
+                tray_message,
                 QSystemTrayIcon.MessageIcon.Warning,
                 12000,
             )
@@ -3275,9 +3421,15 @@ class MainWindow(QMainWindow):
         self._sync_owner = selected_owner
         self._sync_is_manual = manual
         self._last_sync_attempt_at = datetime.now()
+        self._catalog_sync_in_progress = True
         self._active_operation = "catalog_sync"
         self.execution_timeline.set_operation("catalog_sync")
         self._set_busy(True)
+        # Replace the catalog immediately with an explicit activity state. This
+        # prevents a blank/old table from looking like a validated DSN result.
+        self._show_catalog_syncing_state(selected_owner)
+        self._refresh_mode_status()
+        self._refresh_last_refresh()
         self._append_terminal(
             "INFO",
             "Catálogo",
@@ -3300,6 +3452,7 @@ class MainWindow(QMainWindow):
         self.thread_pool.start(worker)
 
     def _catalog_refreshed(self, count: int) -> None:
+        self._catalog_sync_in_progress = False
         refresh = self.runtime.catalog.last_refresh(self._sync_owner) or {}
         status = refresh.get("status")
         if status == "unchanged":
@@ -3361,6 +3514,7 @@ class MainWindow(QMainWindow):
         self._evaluate_due_reminders(datetime.now())
 
     def _catalog_failed(self, trace: str) -> None:
+        self._catalog_sync_in_progress = False
         if self.execution_timeline.operation == "catalog_sync":
             self.execution_timeline.mark_failed()
         refresh = self.runtime.catalog.last_refresh(self._sync_owner) or {}
@@ -3420,6 +3574,10 @@ class MainWindow(QMainWindow):
 
     def _finish_worker(self, worker: FunctionWorker) -> None:
         self._workers.discard(worker)
+        # Defensive cleanup for unexpected worker exits. Normal catalog result
+        # and error handlers clear this before rebuilding the table view.
+        if self._active_operation == "catalog_sync":
+            self._catalog_sync_in_progress = False
         self._active_operation = None
         self._set_busy(False)
         QTimer.singleShot(0, self._dispatch_queue)
@@ -3444,8 +3602,23 @@ class MainWindow(QMainWindow):
         self._update_live_indicator()
         self._selection_changed()
         if busy:
-            self.statusBar().showMessage("Procesando…")
+            is_catalog_sync = self._active_operation == "catalog_sync"
+            self.refresh_button.setText(
+                "Sincronizando…"
+                if is_catalog_sync and not self._sidebar_collapsed
+                else ("" if self._sidebar_collapsed else "Sincronizar")
+            )
+            self.statusBar().showMessage(
+                "Sincronizando catálogo con Impala…"
+                if is_catalog_sync
+                else "Procesando…"
+            )
             return
+        self.refresh_button.setText(
+            "" if self._sidebar_collapsed else "Sincronizar"
+        )
+        self._refresh_mode_status()
+        self._refresh_last_refresh()
         source_state, _ = self._catalog_source_state()
         if self.runtime.settings.impala_ready and source_state == "failed":
             self.statusBar().showMessage(
@@ -4346,6 +4519,12 @@ class MainWindow(QMainWindow):
             self.mode_label.setText("● IMPALA NO DISPONIBLE")
             self.mode_label.setStyleSheet("color:#FFBE55; font-weight:800;")
             tooltip = "El DSN {} no conectó o no pudo completar la consulta".format(dsn)
+        elif state == "syncing":
+            self.mode_label.setText("● SINCRONIZANDO IMPALA")
+            self.mode_label.setStyleSheet("color:#53DDF5; font-weight:800;")
+            tooltip = "Consultando DSN {} para el usuario {}".format(
+                dsn, self._sync_owner
+            )
         elif state in {"ready", "empty"}:
             self.mode_label.setText("● IMPALA DISPONIBLE")
             self.mode_label.setStyleSheet("color:#49D9A8; font-weight:800;")
@@ -4365,6 +4544,13 @@ class MainWindow(QMainWindow):
         if state == "failed":
             self.last_refresh_label.setText(
                 "DSN: {}\nSin información visible".format(dsn)
+            )
+            return
+        if state == "syncing":
+            self.last_refresh_label.setText(
+                "DSN: {}\nSincronizando usuario {}…".format(
+                    dsn, self._sync_owner
+                )
             )
             return
         if state in {"mismatch", "unverified"}:
