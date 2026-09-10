@@ -1,14 +1,14 @@
-"""Asistente corporativo para empaquetar Keeper con Nuitka.
+"""Asistente corporativo para empaquetar Keeper con PyInstaller.
 
-Este archivo no instala, descarga, descifra ni ejecuta PowerShell. Solamente valida
-el entorno existente, actualiza los metadatos visibles y llama a Nuitka mediante
-el mismo Python 3.9.12 con el que fue iniciado.
+El asistente no instala ni descarga componentes, no usa BAT o PowerShell y no
+ejecuta el resultado. Valida el entorno existente, actualiza los metadatos
+visibles y genera una única entrega: ``Keeper.exe``.
 """
 
 from __future__ import annotations
 
 import argparse
-import compileall
+import hashlib
 import importlib.util
 import os
 import platform
@@ -16,10 +16,11 @@ import re
 import struct
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
-from typing import Iterable, List, Optional, Sequence
+from typing import Iterable, List, Optional, Sequence, Tuple
 
 
 ROOT = Path(__file__).resolve().parent
@@ -29,10 +30,12 @@ BUILD_INFO = SOURCE_DIR / "keeper_app" / "build_info.py"
 RESOURCE_DIR = SOURCE_DIR / "keeper_app" / "resources"
 EXPECTED_PYTHON = (3, 9, 12)
 DEFAULT_VERSION = "1.0.0"
+DEFAULT_COMPANY = "Empresa"
+MINIMUM_EXE_SIZE = 1024 * 1024
 
 
 class BuildError(RuntimeError):
-    """Error esperado con una explicación utilizable por el usuario o por TI."""
+    """Error esperado con una explicación utilizable por el usuario."""
 
 
 class BuildCancelled(RuntimeError):
@@ -46,10 +49,9 @@ class BuildMetadata:
     production_date_iso: str
     production_date_display: str
     company: str
-    mode: str
 
 
-def parse_version(value: str) -> tuple[str, str]:
+def parse_version(value: str) -> Tuple[str, str]:
     candidate = value.strip()
     if not re.fullmatch(r"\d+(?:\.\d+){1,3}", candidate):
         raise BuildError(
@@ -63,7 +65,7 @@ def parse_version(value: str) -> tuple[str, str]:
     return visible, windows
 
 
-def parse_production_date(value: str) -> tuple[str, str]:
+def parse_production_date(value: str) -> Tuple[str, str]:
     candidate = value.strip()
     for pattern in ("%d/%m/%Y", "%Y-%m-%d"):
         try:
@@ -109,34 +111,19 @@ def collect_metadata(
         except BuildError as error:
             print("   ERROR: {}\n".format(error))
 
-    company = input("3. Empresa [Empresa]: ").strip() or "Empresa"
-    print("\n4. Formato de salida")
-    print("   1 - Carpeta portable (recomendada para la primera prueba)")
-    print("   2 - Un único Keeper.exe")
-    while True:
-        mode_option = input("   Selección [1]: ").strip() or "1"
-        if mode_option in {"1", "2"}:
-            mode = "standalone" if mode_option == "1" else "onefile"
-            break
-        print("   Escriba 1 o 2.\n")
-
     metadata = BuildMetadata(
         version=version,
         file_version=file_version,
         production_date_iso=production_iso,
         production_date_display=production_display,
-        company=company,
-        mode=mode,
+        company=DEFAULT_COMPANY,
     )
     print("\nResumen")
     print("  Versión:       {}".format(metadata.version))
     print("  Producción:    {}".format(metadata.production_date_display))
-    print("  Empresa:       {}".format(metadata.company))
-    print(
-        "  Salida:        {}".format(
-            "carpeta portable" if metadata.mode == "standalone" else "Keeper.exe"
-        )
-    )
+    print("  Salida:        un único Keeper.exe")
+    print("  Compresor UPX: desactivado")
+    print("  Autoejecución: desactivada")
     confirmation = input("\n¿Comenzar? [S/n]: ").strip().casefold()
     if confirmation not in {"", "s", "si", "sí", "y", "yes"}:
         raise BuildCancelled("Compilación cancelada.")
@@ -157,17 +144,22 @@ def validate_machine() -> None:
     executable = Path(sys.executable)
     if "windowsapps" in str(executable).casefold():
         raise BuildError(
-            "No use el Python de Microsoft Store. Solicite CPython 3.9.12 x64."
+            "No use el Python de Microsoft Store. Use CPython 3.9.12 x64."
         )
 
 
 def missing_modules() -> List[str]:
     required = {
-        "nuitka": "Nuitka",
+        "PyInstaller": "PyInstaller",
         "PySide6": "PySide6-Essentials",
         "pyodbc": "pyodbc",
+        "PIL": "Pillow",
     }
-    return [label for module, label in required.items() if importlib.util.find_spec(module) is None]
+    return [
+        label
+        for module, label in required.items()
+        if importlib.util.find_spec(module) is None
+    ]
 
 
 def validate_files() -> None:
@@ -181,6 +173,17 @@ def validate_files() -> None:
     missing = [str(path.relative_to(ROOT)) for path in required if not path.is_file()]
     if missing:
         raise BuildError("Faltan archivos de Keeper: {}".format(", ".join(missing)))
+
+
+def validate_python_syntax() -> None:
+    python_files = [Path(__file__), ENTRY_POINT]
+    python_files.extend(sorted(SOURCE_DIR.rglob("*.py")))
+    for path in python_files:
+        try:
+            source = path.read_text(encoding="utf-8")
+            compile(source, str(path), "exec")
+        except (OSError, SyntaxError, UnicodeError) as error:
+            raise BuildError("Error de sintaxis en {}: {}".format(path, error))
 
 
 def write_build_info(metadata: BuildMetadata) -> None:
@@ -204,25 +207,99 @@ def write_build_info(metadata: BuildMetadata) -> None:
     )
 
 
-def generate_brand_assets(metadata: BuildMetadata, destination: Path) -> tuple[Path, Path]:
+def _version_tuple(file_version: str) -> Tuple[int, int, int, int]:
+    parts = tuple(int(part) for part in file_version.split("."))
+    if len(parts) != 4:
+        raise BuildError("La versión de Windows debe tener cuatro componentes.")
+    return parts  # type: ignore[return-value]
+
+
+def write_windows_version_file(metadata: BuildMetadata, destination: Path) -> Path:
+    destination.mkdir(parents=True, exist_ok=True)
+    version_file = destination / "keeper-version-info.txt"
+    version_tuple = _version_tuple(metadata.file_version)
+    description = "Keeper - Impala Table Operations - Produccion {}".format(
+        metadata.production_date_display
+    )
+    fields = (
+        ("CompanyName", metadata.company),
+        ("FileDescription", description),
+        ("FileVersion", metadata.file_version),
+        ("InternalName", "Keeper"),
+        ("LegalCopyright", "Uso interno corporativo"),
+        ("OriginalFilename", "Keeper.exe"),
+        ("ProductName", "Keeper"),
+        ("ProductVersion", metadata.file_version),
+        ("Comments", "Produccion {}".format(metadata.production_date_display)),
+    )
+    string_structs = ",\n          ".join(
+        "StringStruct({!r}, {!r})".format(name, value) for name, value in fields
+    )
+    version_file.write_text(
+        """VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers={version_tuple!r},
+    prodvers={version_tuple!r},
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo([
+      StringTable(
+        '040904B0',
+        [
+          {string_structs}
+        ]
+      )
+    ]),
+    VarFileInfo([VarStruct('Translation', [1033, 1200])])
+  ]
+)
+""".format(version_tuple=version_tuple, string_structs=string_structs),
+        encoding="utf-8",
+    )
+    return version_file
+
+
+def generate_windows_icon(destination: Path) -> Path:
     destination.mkdir(parents=True, exist_ok=True)
     if str(SOURCE_DIR) not in sys.path:
         sys.path.insert(0, str(SOURCE_DIR))
+
+    from PIL import Image
     from PySide6.QtWidgets import QApplication
-    from keeper_app.splash import render_keeper_icon, render_keeper_splash
+    from keeper_app.splash import render_keeper_icon
 
     application = QApplication.instance() or QApplication([])
-    icon_path = destination / "keeper-icon.png"
-    splash_path = destination / "keeper-splash.png"
-    icon_saved = render_keeper_icon(512).save(str(icon_path), "PNG")
-    splash_saved = render_keeper_splash(
-        version=metadata.version,
-        production_date=metadata.production_date_display,
-    ).save(str(splash_path), "PNG")
-    if not icon_saved or not splash_saved:
-        raise BuildError("Qt no pudo generar el icono o el splash de Keeper.")
+    png_path = destination / "keeper-icon-source.png"
+    icon_path = destination / "keeper.ico"
+    if not render_keeper_icon(512).save(str(png_path), "PNG"):
+        raise BuildError("Qt no pudo generar el icono temporal de Keeper.")
     application.processEvents()
-    return icon_path, splash_path
+
+    icon_sizes = [
+        (16, 16),
+        (24, 24),
+        (32, 32),
+        (48, 48),
+        (64, 64),
+        (128, 128),
+        (256, 256),
+    ]
+    try:
+        with Image.open(str(png_path)) as image:
+            image.convert("RGBA").save(
+                str(icon_path), format="ICO", sizes=icon_sizes
+            )
+    except (OSError, ValueError) as error:
+        raise BuildError("No se pudo crear keeper.ico: {}".format(error))
+    if not icon_path.is_file() or icon_path.stat().st_size < 100:
+        raise BuildError("El icono de Windows quedó vacío o incompleto.")
+    return icon_path
 
 
 def output_directory(metadata: BuildMetadata) -> Path:
@@ -231,61 +308,50 @@ def output_directory(metadata: BuildMetadata) -> Path:
     return ROOT / "dist" / "Keeper_{}_{}".format(safe_version, stamp)
 
 
-def nuitka_command(
-    metadata: BuildMetadata,
+def pyinstaller_command(
     output_dir: Path,
+    work_dir: Path,
+    spec_dir: Path,
     icon_path: Path,
-    splash_path: Path,
+    version_file: Path,
 ) -> List[str]:
-    command = [
+    return [
         sys.executable,
         "-m",
-        "nuitka",
-        "--mode={}".format(metadata.mode),
-        "--msvc=latest",
-        "--enable-plugin=pyside6",
-        "--include-package=keeper_app",
-        "--include-package=keeper_engine",
-        "--include-module=pyodbc",
-        "--include-data-dir={}={}".format(
-            RESOURCE_DIR,
-            "keeper_app/resources",
-        ),
-        "--windows-console-mode=disable",
-        "--windows-icon-from-ico={}".format(icon_path),
-        "--company-name={}".format(metadata.company),
-        "--product-name=Keeper",
-        "--file-version={}".format(metadata.file_version),
-        "--product-version={}".format(metadata.file_version),
-        "--file-description=Keeper · Impala Table Operations · Producción {}".format(
-            metadata.production_date_display
-        ),
-        "--copyright=Uso interno corporativo",
-        "--output-dir={}".format(output_dir),
-        "--output-filename=Keeper.exe",
-        "--report={}".format(output_dir / "nuitka-report.xml"),
+        "PyInstaller",
+        "--noconfirm",
+        "--onefile",
+        "--windowed",
+        "--noupx",
+        "--name=Keeper",
+        "--distpath={}".format(output_dir),
+        "--workpath={}".format(work_dir),
+        "--specpath={}".format(spec_dir),
+        "--paths={}".format(SOURCE_DIR),
+        "--icon={}".format(icon_path),
+        "--version-file={}".format(version_file),
+        # PyInstaller 6 usa ':' para separar origen y destino también en Windows.
+        "--add-data={}:keeper_app/resources".format(RESOURCE_DIR),
+        "--collect-submodules=keeper_app",
+        "--collect-submodules=keeper_engine",
+        "--hidden-import=pyodbc",
+        "--log-level=INFO",
         str(ENTRY_POINT),
     ]
-    if metadata.mode == "onefile":
-        command.insert(
-            -1,
-            "--onefile-windows-splash-screen-image={}".format(splash_path),
-        )
-    return command
 
 
-def run_nuitka(command: Sequence[str], output_dir: Path) -> None:
+def run_pyinstaller(command: Sequence[str], log_path: Path) -> None:
     environment = os.environ.copy()
     current_pythonpath = environment.get("PYTHONPATH", "")
     environment["PYTHONPATH"] = str(SOURCE_DIR) + (
         os.pathsep + current_pythonpath if current_pythonpath else ""
     )
-    environment["NUITKA_UPDATE_CHECK"] = "never"
-    log_path = output_dir / "compilacion.log.txt"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
     print("\nComando transparente que se ejecutará:\n")
     print(subprocess.list2cmdline(list(command)))
-    print("\nIniciando Nuitka. Esto puede tardar varios minutos...\n")
+    print("\nIniciando PyInstaller. No se descargará ni abrirá nada.\n")
     with log_path.open("w", encoding="utf-8") as log:
+        log.write("Comando:\n{}\n\n".format(subprocess.list2cmdline(list(command))))
         process = subprocess.Popen(
             list(command),
             cwd=str(ROOT),
@@ -295,6 +361,7 @@ def run_nuitka(command: Sequence[str], output_dir: Path) -> None:
             text=True,
             encoding="utf-8",
             errors="replace",
+            shell=False,
         )
         assert process.stdout is not None
         for line in process.stdout:
@@ -303,64 +370,110 @@ def run_nuitka(command: Sequence[str], output_dir: Path) -> None:
         return_code = process.wait()
     if return_code:
         raise BuildError(
-            "Nuitka terminó con código {}. Entregue a TI el archivo {}.".format(
+            "PyInstaller terminó con código {}. Revise el registro {}.".format(
                 return_code, log_path
             )
         )
 
 
-def find_outputs(output_dir: Path) -> List[Path]:
-    return sorted(output_dir.rglob("Keeper.exe"))
+def validate_executable(executable: Path) -> Tuple[int, str]:
+    if not executable.is_file():
+        raise BuildError("PyInstaller finalizó, pero no generó Keeper.exe.")
+    size = executable.stat().st_size
+    if size < MINIMUM_EXE_SIZE:
+        raise BuildError(
+            "Keeper.exe es demasiado pequeño ({} bytes) y no se publicará.".format(
+                size
+            )
+        )
+    with executable.open("rb") as stream:
+        if stream.read(2) != b"MZ":
+            raise BuildError("El resultado no contiene una cabecera ejecutable de Windows.")
+        digest = hashlib.sha256()
+        stream.seek(0)
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return size, digest.hexdigest()
 
 
-def compile_keeper(metadata: BuildMetadata) -> List[Path]:
-    print("\n[1/5] Validando el equipo...")
+def compile_keeper(metadata: BuildMetadata) -> Tuple[Path, int, str, Path]:
+    print("\n[1/6] Validando el equipo y las dependencias...")
     validate_machine()
     validate_files()
     missing = missing_modules()
     if missing:
         raise BuildError(
-            "Faltan dependencias aprobadas: {}. Solicite a TI ejecutar: "
-            "python -m pip install -r requirements-compilacion.txt".format(
-                ", ".join(missing)
-            )
+            "Faltan dependencias aprobadas: {}. Instálelas con Python 3.9.12 "
+            "desde el repositorio autorizado usando: python -m pip install -r "
+            "requirements-compilacion.txt".format(", ".join(missing))
         )
 
-    print("[2/5] Verificando sintaxis Python...")
-    if not compileall.compile_dir(str(SOURCE_DIR), quiet=1, force=True):
-        raise BuildError("Hay un error de sintaxis dentro de src.")
+    print("[2/6] Verificando sintaxis Python sin generar archivos auxiliares...")
+    validate_python_syntax()
 
-    print("[3/5] Actualizando versión, fecha, icono y splash...")
+    print("[3/6] Actualizando versión, fecha, icono y splash interno...")
     write_build_info(metadata)
-    destination = output_directory(metadata)
-    destination.mkdir(parents=True, exist_ok=False)
-    icon_path, splash_path = generate_brand_assets(
-        metadata, destination / "branding"
-    )
+    build_root = ROOT / "build"
+    build_root.mkdir(parents=True, exist_ok=True)
+    log_stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    log_path = build_root / "logs" / "compilacion_{}.log.txt".format(log_stamp)
 
-    print("[4/5] Compilando con Nuitka y MSVC...")
-    command = nuitka_command(
-        metadata,
-        destination,
-        icon_path,
-        splash_path,
-    )
-    run_nuitka(command, destination)
+    with tempfile.TemporaryDirectory(
+        prefix="keeper-pyinstaller-", dir=str(build_root)
+    ) as temporary_name:
+        temporary = Path(temporary_name)
+        icon_path = generate_windows_icon(temporary / "branding")
+        version_file = write_windows_version_file(metadata, temporary / "metadata")
 
-    print("[5/5] Localizando el ejecutable...")
-    outputs = find_outputs(destination)
-    if not outputs:
-        raise BuildError(
-            "Nuitka finalizó, pero no se encontró Keeper.exe dentro de {}.".format(
-                destination
-            )
+        print("[4/6] Empaquetando un único Keeper.exe con PyInstaller...")
+        temporary_dist = temporary / "dist"
+        command = pyinstaller_command(
+            temporary_dist,
+            temporary / "work",
+            temporary / "spec",
+            icon_path,
+            version_file,
         )
-    return outputs
+        run_pyinstaller(command, log_path)
+
+        print("[5/6] Validando la cabecera, tamaño e integridad SHA-256...")
+        temporary_executable = temporary_dist / "Keeper.exe"
+        size, digest = validate_executable(temporary_executable)
+
+        print("[6/6] Publicando una carpeta que contiene solamente Keeper.exe...")
+        destination = output_directory(metadata)
+        destination_created = False
+        try:
+            destination.mkdir(parents=True, exist_ok=False)
+            destination_created = True
+            final_executable = destination / "Keeper.exe"
+            # build/ y dist/ viven en el mismo proyecto: os.replace publica el
+            # ejecutable validado de forma atómica y evita una segunda copia.
+            os.replace(str(temporary_executable), str(final_executable))
+            final_size, final_digest = validate_executable(final_executable)
+        except Exception:
+            if (
+                destination_created
+                and destination.is_dir()
+                and not any(destination.iterdir())
+            ):
+                destination.rmdir()
+            raise
+        if final_size != size or final_digest != digest:
+            raise BuildError("El Keeper.exe publicado no coincide con el validado.")
+
+    with log_path.open("a", encoding="utf-8") as log:
+        log.write("\nResultado validado: {}\n".format(final_executable))
+        log.write("Tamaño: {} bytes\n".format(size))
+        log.write("SHA-256: {}\n".format(digest))
+        log.write("Autoejecución: no\n")
+
+    return final_executable, size, digest, log_path
 
 
 def parse_args(arguments: Optional[Iterable[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Asistente seguro para compilar Keeper con Nuitka."
+        description="Asistente seguro para generar un Keeper.exe con PyInstaller."
     )
     parser.add_argument(
         "--check",
@@ -376,13 +489,14 @@ def main(arguments: Optional[Iterable[str]] = None) -> int:
         if args.check:
             validate_machine()
             validate_files()
+            validate_python_syntax()
             missing = missing_modules()
             if missing:
                 raise BuildError("Faltan: {}".format(", ".join(missing)))
-            print("Equipo listo para compilar Keeper.")
+            print("Equipo listo para generar Keeper.exe con PyInstaller.")
             return 0
         metadata = collect_metadata()
-        outputs = compile_keeper(metadata)
+        executable, size, digest, log_path = compile_keeper(metadata)
     except BuildCancelled as error:
         print("\n{}".format(error))
         return 2
@@ -395,10 +509,14 @@ def main(arguments: Optional[Iterable[str]] = None) -> int:
 
     print("\n" + "=" * 66)
     print("KEEPER COMPILADO CORRECTAMENTE")
-    for output in outputs:
-        print("  {}".format(output))
+    print("  Ejecutable: {}".format(executable))
+    print("  Tamaño:     {:.1f} MB".format(size / (1024 * 1024)))
+    print("  SHA-256:    {}".format(digest))
+    print("  Registro:   {}".format(log_path))
     print("=" * 66)
-    print("Pruebe primero este ejecutable con tablas desechables de Impala.")
+    print("La carpeta de entrega contiene únicamente Keeper.exe.")
+    print("El asistente NO ejecutó Keeper.exe al terminar.")
+    print("Valídelo primero con tablas desechables de Impala.")
     return 0
 
 

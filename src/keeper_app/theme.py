@@ -98,6 +98,36 @@ QPushButton[nav="true"][active="true"] {
     font-size: 10px;
     padding-top: 3px;
 }
+#SideControlLabel {
+    color: #71859A;
+    font-size: 8px;
+    font-weight: 850;
+    letter-spacing: 1px;
+    margin-top: 2px;
+}
+#SideContextCombo {
+    color: #E4EEF3;
+    background: #0D2232;
+    border: 1px solid #234156;
+    border-radius: 7px;
+    min-height: 29px;
+    padding: 0 8px;
+    font-size: 10px;
+}
+QPushButton[sidePrimary="true"] {
+    color: #07131F;
+    background: #31D7F4;
+    border: 1px solid #31D7F4;
+    min-height: 30px;
+    font-size: 10px;
+    font-weight: 850;
+}
+QPushButton[sidePrimary="true"]:hover { background: #74E8F8; }
+QPushButton[sidePrimary="true"]:disabled {
+    color: #6E8190;
+    background: #193044;
+    border-color: #294256;
+}
 
 /* Page framing */
 #TopEyebrow, #ControlLabel {
@@ -145,6 +175,12 @@ QPushButton[nav="true"][active="true"] {
 }
 #PolicyValue { color: #FFCC6E; font-size: 14px; font-weight: 850; }
 #PolicyCopy { color: #8193A5; font-size: 8px; }
+#CompactCatalogTools { background: transparent; }
+QPushButton[filterActive="true"] {
+    color: #08677A;
+    background: #DDF6FA;
+    border-color: #69CFE0;
+}
 
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QTimeEdit, QDateEdit,
 QDateTimeEdit, QTextEdit, QPlainTextEdit {
@@ -196,6 +232,27 @@ QComboBox QAbstractItemView::item:selected {
 QComboBox QAbstractItemView::item:disabled {
     background-color: #F1F4F5;
     color: #8A969D;
+}
+/* Terminal filters use a deliberate dark popup. The explicit object selector
+   also survives Windows creating the popup as a separate native window. */
+QAbstractItemView#TerminalLevelPopup {
+    background-color: #0B1927;
+    color: #E5EFF4;
+    border: 1px solid #31536B;
+    outline: 0;
+    selection-background-color: #176078;
+    selection-color: #FFFFFF;
+}
+QAbstractItemView#TerminalLevelPopup::item {
+    min-height: 29px;
+    padding: 4px 9px;
+    background-color: #0B1927;
+    color: #E5EFF4;
+}
+QAbstractItemView#TerminalLevelPopup::item:hover,
+QAbstractItemView#TerminalLevelPopup::item:selected {
+    background-color: #176078;
+    color: #FFFFFF;
 }
 QComboBox::drop-down {
     background: transparent;
@@ -375,22 +432,22 @@ QHeaderView::section {
     letter-spacing: 2px;
 }
 #InspectorDatabase { color: #31D7F4; font-size: 10px; font-weight: 850; }
-#InspectorName { color: #F3F8FA; font-size: 18px; font-weight: 800; }
+#InspectorName { color: #F3F8FA; font-size: 16px; font-weight: 800; }
 #InspectorRisk { color: #8293A3; font-size: 10px; font-weight: 800; }
 #InspectorFact {
     background: #162538;
     border: 1px solid #243A50;
     border-radius: 8px;
 }
-#InspectorFactValue { color: #F2F8FA; font-size: 15px; font-weight: 800; }
-#InspectorFactLabel { color: #6F8295; font-size: 9px; font-weight: 800; }
+#InspectorFactValue { color: #F2F8FA; font-size: 14px; font-weight: 800; }
+#InspectorFactLabel { color: #6F8295; font-size: 8px; font-weight: 800; }
 #InspectorDivider { background: #26394A; border: none; }
-#InspectorMeta { color: #A9B6C2; padding: 3px 0; }
+#InspectorMeta { color: #A9B6C2; padding: 1px 0; }
 #InspectorAction {
     color: #E1E9ED;
     background: #17283A;
     border-left: 3px solid #31D7F4;
-    padding: 11px;
+    padding: 8px;
     line-height: 1.35;
 }
 

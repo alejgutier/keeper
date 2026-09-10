@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import os
 import sys
-import tempfile
 from pathlib import Path
 
 from PySide6.QtCore import QCoreApplication, QElapsedTimer, QLockFile, QTimer
@@ -14,24 +12,6 @@ from .main_window import MainWindow
 from .runtime import KeeperRuntime
 from .splash import create_splash
 from .theme import APP_STYLE
-
-
-def _close_nuitka_onefile_splash() -> None:
-    """Tell Nuitka's extraction splash that Keeper's own splash is now visible."""
-    parent = os.environ.get("NUITKA_ONEFILE_PARENT", "").strip()
-    if not parent.isdigit():
-        return
-    feedback = Path(tempfile.gettempdir()) / "onefile_{}_splash_feedback.tmp".format(
-        parent
-    )
-    try:
-        feedback.unlink()
-    except FileNotFoundError:
-        pass
-    except OSError:
-        # The native splash also closes when the onefile parent exits. Failure to
-        # remove this signal must never prevent Keeper from starting.
-        pass
 
 
 def main() -> int:
@@ -51,7 +31,6 @@ def main() -> int:
     splash = create_splash()
     splash.show()
     app.processEvents()
-    _close_nuitka_onefile_splash()
 
     instance_lock = QLockFile(str(app_data_dir() / "keeper.lock"))
     if not instance_lock.tryLock(100):

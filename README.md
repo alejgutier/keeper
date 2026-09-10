@@ -32,9 +32,10 @@ en la ejecucion ni en la compilacion asistida de esta version.
 - Python 3.9.12 de 64 bits.
 - PySide6 Essentials 6.8.3.
 - pyodbc y el controlador ODBC de Impala aprobado por la empresa.
+- PyInstaller 6.22.2 y Pillow 11.3.0 solamente para generar el ejecutable.
 
-Las dependencias deben ser instaladas por TI o desde el repositorio corporativo autorizado.
-Keeper no descarga ni instala componentes por cuenta propia.
+Las dependencias deben instalarse desde el repositorio corporativo autorizado. Keeper y su
+asistente de compilacion no descargan ni instalan componentes por cuenta propia.
 
 ## Inicio controlado
 
@@ -46,18 +47,18 @@ python run_keeper.py
 
 Keeper inicia buscando los DSN ODBC de Impala instalados en Windows. Excluye perfiles cuyo nombre
 o controlador contenga `sample`, prioriza `impala-virtual-prd` y, si no existe, selecciona otro DSN
-de Impala disponible. El encabezado permite cambiar entre los DSN detectados sin abrir la
-configuracion. La primera sincronizacion se ejecuta en segundo plano para el usuario de la
+de Impala disponible. La barra lateral permite cambiar el usuario y el DSN detectado sin abrir
+la configuracion. La primera sincronizacion se ejecuta en segundo plano para el usuario de la
 sesion del PC. Si Impala no responde, Keeper conserva el ultimo snapshot local valido, pero no
 ejecuta mantenimiento hasta recuperar la conexion.
 
-## Compilación asistida con Nuitka
+## Compilación asistida con PyInstaller
 
 El asistente es un archivo Python transparente. No ejecuta BAT ni PowerShell, no descarga
-componentes y no solicita permisos administrativos. Requiere que TI haya provisionado las
-dependencias y Microsoft Visual C++ Build Tools en el equipo de compilación.
+componentes, no solicita permisos administrativos y nunca abre el ejecutable generado. No
+requiere Microsoft Visual C++ Build Tools.
 
-Primero, TI puede instalar las dependencias desde su repositorio corporativo autorizado:
+Una sola vez, instale las dependencias con Python 3.9.12 desde el repositorio autorizado:
 
 ```text
 python -m pip install -r requirements-compilacion.txt
@@ -69,14 +70,19 @@ Luego ejecute desde una consola normal abierta en la carpeta de Keeper:
 python compilar_keeper.py
 ```
 
-El asistente solicitará versión, fecha de producción, empresa y tipo de salida. La opción
-predeterminada genera una carpeta portable porque facilita diagnosticar dependencias; después de
-validarla puede elegir la opción de un solo `Keeper.exe`. Cada compilación se guarda en una carpeta
-nueva dentro de `dist`, junto con un reporte de Nuitka y `compilacion.log.txt`.
+El asistente solicitará únicamente versión y fecha de producción. Siempre empaqueta en
+modo `--onefile --windowed --noupx`. La entrega queda dentro de una carpeta nueva en `dist` y esa
+carpeta contiene **solamente `Keeper.exe`**. El registro técnico queda separado en `build/logs`,
+por lo que no forma parte de la entrega.
 
-El comando opcional `python compilar_keeper.py --check` comprueba el equipo sin compilar. Keeper
-exige CPython 3.9.12 de 64 bits y usa MSVC instalado por la empresa para evitar descargas de
-compiladores durante el proceso.
+El comando opcional `python compilar_keeper.py --check` comprueba el equipo sin compilar. El
+asistente exige CPython 3.9.12 de 64 bits, valida la cabecera PE, el tamaño y el SHA-256 del
+resultado, y no ejecuta `Keeper.exe` al terminar.
+
+`--onefile` significa que el archivo entregable es uno solo. Al abrirlo, PyInstaller extrae sus
+componentes de forma temporal en una carpeta `%TEMP%\_MEI...` y los elimina al cerrar; no aparece
+un ZIP para el usuario ni se requiere ejecutar un segundo archivo. El splash propio de Keeper se
+muestra desde la aplicacion y conserva la versión y fecha indicadas al compilar.
 
 ## Funciones conservadas
 
@@ -106,8 +112,9 @@ compiladores durante el proceso.
 - bloqueo distribuido por tabla mediante un artefacto mínimo en Impala: dos equipos no pueden
   recrear simultáneamente la misma tabla y compute/owner/depuración rechazan una tabla bloqueada;
   el candado renueva un lease cada 10 minutos y se considera vencido después de 30 minutos sin
-  señal. Keeper solo retira automáticamente un candado huérfano cuando dos lecturas confirman al
-  mismo propietario y no existen temporales, backups ni cuarentenas de aquella recreación;
+  señal. La creación atómica confirma la propiedad incluso si el ODBC presenta las propiedades
+  con otro formato; Keeper también reconoce y libera de inmediato un candado de este equipo cuyo
+  trabajo ya terminó, siempre que no existan temporales, backups ni cuarentenas;
 - cola de trabajos con máximo global y límites separados para recreaciones, estadísticas y
   operaciones livianas; pausa, cancelación real de pendientes o activos y reintento exclusivo de
   fallidos sin bloquear la navegación;

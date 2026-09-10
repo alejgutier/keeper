@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QProgressBar,
+    QSizePolicy,
     QSplitter,
     QStackedWidget,
     QSystemTrayIcon,
@@ -262,9 +263,13 @@ class ExecutionTimeline(QWidget):
         )
 
         left = title_width + 14.0
-        right = max(left + 140.0, float(self.width()) - 34.0)
+        available_width = max(140.0, float(self.width()) - left - 12.0)
         y = 20.0
-        step_width = (right - left) / float(max(1, count - 1))
+        # Each stage owns one complete horizontal cell. Unlike positioning the
+        # first and last nodes on the widget edges, this keeps both labels
+        # inside the paint area even on compact corporate laptop screens.
+        step_width = available_width / float(max(1, count))
+        points = [left + (index + 0.5) * step_width for index in range(count)]
 
         for index in range(count - 1):
             color = "#27C9A0" if index + 1 < self._current else "#294156"
@@ -272,9 +277,9 @@ class ExecutionTimeline(QWidget):
                 color = "#56303A"
             painter.setPen(QPen(QColor(color), 3.0))
             painter.drawLine(
-                int(left + index * step_width + 8),
+                int(points[index] + 8),
                 int(y),
-                int(left + (index + 1) * step_width - 8),
+                int(points[index + 1] - 8),
                 int(y),
             )
 
@@ -284,7 +289,7 @@ class ExecutionTimeline(QWidget):
         label_font = painter.font()
         label_font.setPointSizeF(7.0)
         for index, label in enumerate(self._stages, start=1):
-            x = left + (index - 1) * step_width
+            x = points[index - 1]
             completed = index < self._current or (
                 self._state == "complete" and index <= self._current
             )
@@ -307,10 +312,15 @@ class ExecutionTimeline(QWidget):
             )
             painter.setFont(label_font)
             painter.setPen(QColor("#B8C7D0" if completed or active else "#607489"))
+            visible_label = painter.fontMetrics().elidedText(
+                label,
+                Qt.TextElideMode.ElideRight,
+                max(16, int(step_width - 6.0)),
+            )
             painter.drawText(
                 QRectF(x - step_width / 2.0, 32.0, step_width, 17.0),
                 Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
-                label,
+                visible_label,
             )
 
 
@@ -397,11 +407,11 @@ class MainWindow(QMainWindow):
         self.main_splitter.setChildrenCollapsible(False)
         self.main_splitter.addWidget(self.pages)
         self.terminal_frame = self._build_terminal()
-        self.terminal_frame.setMinimumHeight(190)
+        self.terminal_frame.setMinimumHeight(255)
         self.main_splitter.addWidget(self.terminal_frame)
-        self.main_splitter.setStretchFactor(0, 5)
+        self.main_splitter.setStretchFactor(0, 4)
         self.main_splitter.setStretchFactor(1, 3)
-        self.main_splitter.setSizes([560, 315])
+        self.main_splitter.setSizes([490, 385])
         root_layout.addWidget(self.main_splitter, 1)
 
         terminal_toggle = QAction("Alternar terminal en pantalla completa", self)
@@ -418,9 +428,9 @@ class MainWindow(QMainWindow):
     def _build_sidebar(self) -> QWidget:
         panel = QFrame()
         panel.setObjectName("Sidebar")
-        panel.setFixedWidth(188)
+        panel.setFixedWidth(208)
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(13, 18, 13, 13)
+        layout.setContentsMargins(12, 15, 12, 11)
         layout.setSpacing(6)
         brand_row = QHBoxLayout()
         icon = QLabel("K/")
@@ -437,7 +447,7 @@ class MainWindow(QMainWindow):
         brand_row.addWidget(icon)
         brand_row.addLayout(brand_text)
         layout.addLayout(brand_row)
-        layout.addSpacing(19)
+        layout.addSpacing(13)
 
         section = QLabel("NAVEGACIÓN")
         section.setObjectName("SideSection")
@@ -446,13 +456,54 @@ class MainWindow(QMainWindow):
         self._add_nav(layout, "≣   Cola", 1)
         self._add_nav(layout, "◷   Historial", 2)
         self._add_nav(layout, "◇   Vigilancia", 3)
+
+        layout.addSpacing(10)
+        context = QLabel("CONTEXTO IMPALA")
+        context.setObjectName("SideSection")
+        layout.addWidget(context)
+        owner_label = QLabel("USUARIO")
+        owner_label.setObjectName("SideControlLabel")
+        layout.addWidget(owner_label)
+        self.owner_combo = QComboBox()
+        self.owner_combo.setObjectName("SideContextCombo")
+        self.owner_combo.setEditable(False)
+        self.owner_combo.setToolTip(
+            "Usuario consultado. La última opción permite cargar y conservar "
+            "un snapshot independiente para otro usuario."
+        )
+        self.owner_combo.view().setMinimumWidth(245)
+        self.owner_combo.activated.connect(self._owner_selected)
+        layout.addWidget(self.owner_combo)
+
+        dsn_label = QLabel("DSN ODBC")
+        dsn_label.setObjectName("SideControlLabel")
+        layout.addWidget(dsn_label)
+        self.dsn_combo = QComboBox()
+        self.dsn_combo.setObjectName("SideContextCombo")
+        self.dsn_combo.setToolTip(
+            "DSN de Impala activo. Solo puede cambiarse cuando no hay trabajos "
+            "activos ni pendientes."
+        )
+        self.dsn_combo.view().setMinimumWidth(245)
+        self.dsn_combo.activated.connect(self._dsn_selected)
+        layout.addWidget(self.dsn_combo)
+
+        self.refresh_button = QPushButton("↻  Sincronizar")
+        self.refresh_button.setProperty("sidePrimary", True)
+        self.refresh_button.setToolTip(
+            "Sincronizar ahora el catálogo de Impala para el usuario seleccionado"
+        )
+        self.refresh_button.clicked.connect(
+            lambda checked=False: self.refresh_catalog(manual=True)
+        )
+        layout.addWidget(self.refresh_button)
         layout.addStretch(1)
 
         status = QFrame()
         status.setObjectName("SideStatus")
-        status.setMinimumHeight(128)
+        status.setMinimumHeight(88)
         status_layout = QVBoxLayout(status)
-        status_layout.setContentsMargins(13, 12, 13, 12)
+        status_layout.setContentsMargins(11, 9, 11, 9)
         sync_label = QLabel("CONEXIÓN IMPALA")
         sync_label.setObjectName("SideSection")
         status_layout.addWidget(sync_label)
@@ -460,13 +511,6 @@ class MainWindow(QMainWindow):
         self.mode_label.setObjectName("ModeLabel")
         self.mode_label.setWordWrap(True)
         status_layout.addWidget(self.mode_label)
-        self.sidebar_dsn_label = QLabel()
-        self.sidebar_dsn_label.setObjectName("SideDsn")
-        self.sidebar_dsn_label.setWordWrap(True)
-        self.sidebar_dsn_label.setTextInteractionFlags(
-            Qt.TextInteractionFlag.TextSelectableByMouse
-        )
-        status_layout.addWidget(self.sidebar_dsn_label)
         self.last_refresh_label = QLabel("Sin actualización")
         self.last_refresh_label.setStyleSheet("color:#8F9DB2; font-size:11px;")
         self.last_refresh_label.setWordWrap(True)
@@ -524,76 +568,63 @@ class MainWindow(QMainWindow):
             self._refresh_reminders()
         self._update_queue_progress()
 
+    def _toggle_catalog_search(self) -> None:
+        visible = not self.search.isVisible()
+        self.search.setVisible(visible)
+        self.search_toggle_button.setText("×  Ocultar" if visible else "⌕  Buscar")
+        if visible:
+            self.search.setFocus()
+            self.search.selectAll()
+
+    def _catalog_search_changed(self, text: str) -> None:
+        active = bool(str(text).strip())
+        self.search_toggle_button.setProperty("filterActive", active)
+        self.search_toggle_button.setToolTip(
+            "Filtro activo; pulsa para mostrarlo u ocultarlo"
+            if active
+            else "Mostrar u ocultar el filtro de tablas"
+        )
+        self.search_toggle_button.style().unpolish(self.search_toggle_button)
+        self.search_toggle_button.style().polish(self.search_toggle_button)
+        self._refresh_table()
+
     def _build_tables_page(self) -> QWidget:
         page = QWidget()
         page.setObjectName("Page")
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(20, 11, 20, 12)
-        layout.setSpacing(9)
-
-        header = QHBoxLayout()
-        titles = QVBoxLayout()
-        titles.setSpacing(0)
-        title = QLabel("Custodia operativa")
-        title.setObjectName("PageTitle")
-        self.subtitle = QLabel("Snapshot local con continuidad entre cargas de Impala")
-        self.subtitle.setObjectName("PageSubtitle")
-        titles.addWidget(title)
-        titles.addWidget(self.subtitle)
-        header.addLayout(titles)
-        header.addStretch(1)
-        owner_field = QVBoxLayout()
-        owner_field.setSpacing(3)
-        owner_label = QLabel("USUARIO")
-        owner_label.setObjectName("ControlLabel")
-        owner_field.addWidget(owner_label)
-        self.owner_combo = QComboBox()
-        self.owner_combo.setEditable(False)
-        self.owner_combo.setMinimumWidth(190)
-        self.owner_combo.setToolTip(
-            "Inicia con el usuario de la sesión del PC. La última opción permite "
-            "consultar y conservar un snapshot independiente para otro usuario."
-        )
-        self.owner_combo.activated.connect(self._owner_selected)
-        owner_field.addWidget(self.owner_combo)
-        header.addLayout(owner_field)
-        dsn_field = QVBoxLayout()
-        dsn_field.setSpacing(3)
-        dsn_label = QLabel("DSN ODBC")
-        dsn_label.setObjectName("ControlLabel")
-        dsn_field.addWidget(dsn_label)
-        self.dsn_combo = QComboBox()
-        self.dsn_combo.setMinimumWidth(190)
-        self.dsn_combo.setToolTip(
-            "DSN de Impala activo. El cambio se guarda y la conexión se valida "
-            "durante la siguiente sincronización."
-        )
-        self.dsn_combo.activated.connect(self._dsn_selected)
-        dsn_field.addWidget(self.dsn_combo)
-        header.addLayout(dsn_field)
-        self.refresh_button = QPushButton("↻  Sincronizar Impala")
-        self.refresh_button.setProperty("primary", True)
-        self.refresh_button.clicked.connect(
-            lambda checked=False: self.refresh_catalog(manual=True)
-        )
-        header.addWidget(self.refresh_button)
-        layout.addLayout(header)
+        layout.setContentsMargins(14, 6, 14, 7)
+        layout.setSpacing(5)
 
         layout.addWidget(self._build_command_deck())
 
-        controls = QHBoxLayout()
+        controls_host = QWidget()
+        controls_host.setObjectName("CompactCatalogTools")
+        controls_host.setFixedHeight(30)
+        controls = QHBoxLayout(controls_host)
+        controls.setContentsMargins(0, 0, 0, 0)
+        controls.setSpacing(6)
+        self.search_toggle_button = QPushButton("⌕  Buscar")
+        self.search_toggle_button.setFixedHeight(28)
+        self.search_toggle_button.setToolTip("Mostrar u ocultar el filtro de tablas")
+        self.search_toggle_button.clicked.connect(self._toggle_catalog_search)
+        controls.addWidget(self.search_toggle_button)
         self.search = QLineEdit()
-        self.search.setPlaceholderText("⌕  Buscar tabla, zona o señal…")
+        self.search.setPlaceholderText("Tabla, zona o señal…")
         self.search.setClearButtonEnabled(True)
-        self.search.textChanged.connect(self._refresh_table)
+        self.search.setMaximumWidth(430)
+        self.search.setFixedHeight(28)
+        self.search.hide()
+        self.search.textChanged.connect(self._catalog_search_changed)
         controls.addWidget(self.search, 1)
+        controls.addStretch(1)
         self.pending_label = QLabel("")
         self.pending_label.setObjectName("PendingPill")
         controls.addWidget(self.pending_label)
         self.select_all_button = QPushButton("✓  Seleccionar visibles")
+        self.select_all_button.setFixedHeight(28)
         self.select_all_button.clicked.connect(self._toggle_all_visible)
         controls.addWidget(self.select_all_button)
-        layout.addLayout(controls)
+        layout.addWidget(controls_host)
 
         self.table = QTableWidget(0, len(self.TABLE_COLUMNS))
         self.table.setObjectName("CatalogTable")
@@ -604,7 +635,7 @@ class MainWindow(QMainWindow):
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setShowGrid(False)
         self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(43)
+        self.table.verticalHeader().setDefaultSectionSize(40)
         header_view = self.table.horizontalHeader()
         header_view.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         header_view.resizeSection(0, 46)
@@ -671,10 +702,10 @@ class MainWindow(QMainWindow):
     def _build_command_deck(self) -> QWidget:
         deck = QFrame()
         deck.setObjectName("CommandDeck")
-        deck.setFixedHeight(76)
+        deck.setFixedHeight(68)
         layout = QHBoxLayout(deck)
-        layout.setContentsMargins(10, 7, 10, 7)
-        layout.setSpacing(7)
+        layout.setContentsMargins(8, 5, 8, 5)
+        layout.setSpacing(5)
 
         radar = QVBoxLayout()
         radar.setSpacing(1)
@@ -758,8 +789,8 @@ class MainWindow(QMainWindow):
         inspector.setMinimumWidth(285)
         inspector.setMaximumWidth(355)
         layout = QVBoxLayout(inspector)
-        layout.setContentsMargins(18, 14, 18, 14)
-        layout.setSpacing(6)
+        layout.setContentsMargins(14, 9, 14, 9)
+        layout.setSpacing(3)
 
         eyebrow = QLabel("SEÑAL DE TABLA")
         eyebrow.setObjectName("InspectorEyebrow")
@@ -797,7 +828,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.inspector_layout)
         layout.addWidget(self.inspector_stats)
         layout.addWidget(self.inspector_local)
-        layout.addSpacing(3)
+        layout.addSpacing(1)
 
         next_label = QLabel("SIGUIENTE MOVIMIENTO")
         next_label.setObjectName("InspectorEyebrow")
@@ -805,11 +836,15 @@ class MainWindow(QMainWindow):
         self.inspector_action = QLabel("Marca una tabla para habilitar acciones seguras.")
         self.inspector_action.setObjectName("InspectorAction")
         self.inspector_action.setWordWrap(True)
-        self.inspector_action.setMinimumHeight(68)
+        self.inspector_action.setMinimumHeight(54)
+        self.inspector_action.setSizePolicy(
+            QSizePolicy.Policy.Preferred,
+            QSizePolicy.Policy.Expanding,
+        )
         self.inspector_action.setAlignment(
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
         )
-        layout.addWidget(self.inspector_action)
+        layout.addWidget(self.inspector_action, 1)
         self.resolve_conflict_button = QPushButton("⚖  Resolver conflicto")
         self.resolve_conflict_button.setProperty("conflict", True)
         self.resolve_conflict_button.clicked.connect(self._resolve_current_conflict)
@@ -821,9 +856,9 @@ class MainWindow(QMainWindow):
     def _inspector_fact(label: str, value: str):
         frame = QFrame()
         frame.setObjectName("InspectorFact")
-        frame.setMinimumHeight(50)
+        frame.setMinimumHeight(44)
         layout = QVBoxLayout(frame)
-        layout.setContentsMargins(11, 9, 11, 9)
+        layout.setContentsMargins(9, 6, 9, 6)
         value_label = QLabel(value)
         value_label.setObjectName("InspectorFactValue")
         label_widget = QLabel(label)
@@ -1216,11 +1251,21 @@ class MainWindow(QMainWindow):
         header = QWidget()
         header.setObjectName("TerminalHeader")
         header_layout = QHBoxLayout(header)
-        header_layout.setContentsMargins(14, 5, 10, 5)
-        title = QLabel("●  TERMINAL DE EJECUCIÓN")
+        header_layout.setContentsMargins(12, 4, 8, 4)
+        header_layout.setSpacing(6)
+        title = QLabel("●  TERMINAL")
         title.setObjectName("TerminalTitle")
+        title.setToolTip("Terminal de ejecución auditable")
         header_layout.addWidget(title)
         self.terminal_level_filter = QComboBox()
+        self.terminal_level_filter.view().setObjectName("TerminalLevelPopup")
+        self.terminal_level_filter.view().setStyleSheet(
+            "QAbstractItemView { background:#0B1927; color:#E5EFF4; "
+            "border:1px solid #31536B; outline:0; }"
+            "QAbstractItemView::item { min-height:29px; padding:4px 9px; "
+            "background:#0B1927; color:#E5EFF4; }"
+            "QAbstractItemView::item:selected { background:#176078; color:#FFFFFF; }"
+        )
         for label, value in (
             ("Todos", ""),
             ("Info", "INFO"),
@@ -1230,13 +1275,34 @@ class MainWindow(QMainWindow):
             ("SQL", "SQL"),
         ):
             self.terminal_level_filter.addItem(label, value)
-        self.terminal_level_filter.setFixedWidth(98)
+            item_index = self.terminal_level_filter.count() - 1
+            # Some corporate Windows palettes override popup text colours
+            # after the application stylesheet is applied.  Persist the
+            # foreground/background roles in the model as a second line of
+            # defence so every level remains readable.
+            self.terminal_level_filter.setItemData(
+                item_index,
+                QBrush(QColor("#E5EFF4")),
+                Qt.ItemDataRole.ForegroundRole,
+            )
+            self.terminal_level_filter.setItemData(
+                item_index,
+                QBrush(QColor("#0B1927")),
+                Qt.ItemDataRole.BackgroundRole,
+            )
+        self.terminal_level_filter.setFixedWidth(88)
         self.terminal_level_filter.currentIndexChanged.connect(self._render_terminal)
         header_layout.addWidget(self.terminal_level_filter)
+        self.terminal_search_button = QPushButton("⌕")
+        self.terminal_search_button.setFixedSize(30, 27)
+        self.terminal_search_button.setToolTip("Mostrar búsqueda en la terminal")
+        self.terminal_search_button.clicked.connect(self._toggle_terminal_search)
+        header_layout.addWidget(self.terminal_search_button)
         self.terminal_search = QLineEdit()
         self.terminal_search.setPlaceholderText("Buscar en terminal…")
         self.terminal_search.setClearButtonEnabled(True)
-        self.terminal_search.setMaximumWidth(185)
+        self.terminal_search.setMaximumWidth(155)
+        self.terminal_search.hide()
         self._terminal_filter_timer = QTimer(self)
         self._terminal_filter_timer.setSingleShot(True)
         self._terminal_filter_timer.setInterval(140)
@@ -1256,7 +1322,7 @@ class MainWindow(QMainWindow):
         header_layout.addWidget(self.terminal_live_label)
         self.terminal_fullscreen_button = QPushButton("⛶  Expandir")
         self.terminal_fullscreen_button.setFixedHeight(27)
-        self.terminal_fullscreen_button.setMinimumWidth(104)
+        self.terminal_fullscreen_button.setMinimumWidth(88)
         self.terminal_fullscreen_button.setToolTip(
             "Expandir la terminal sobre toda la pantalla (F11). Esc para volver."
         )
@@ -1264,16 +1330,18 @@ class MainWindow(QMainWindow):
             self._toggle_terminal_fullscreen
         )
         header_layout.addWidget(self.terminal_fullscreen_button)
-        copy = QPushButton("Copiar línea")
+        copy = QPushButton("Copiar")
         copy.setFixedHeight(27)
+        copy.setToolTip("Copiar la línea o selección actual")
         copy.clicked.connect(self._copy_terminal_selection)
         header_layout.addWidget(copy)
         export = QPushButton("Descargar")
         export.setFixedHeight(27)
         export.clicked.connect(self._export_terminal)
         header_layout.addWidget(export)
-        clear = QPushButton("Limpiar vista")
+        clear = QPushButton("Limpiar")
         clear.setFixedHeight(27)
+        clear.setToolTip("Limpiar únicamente la vista de la terminal")
         clear.clicked.connect(self._clear_terminal_view)
         header_layout.addWidget(clear)
         layout.addWidget(header)
@@ -1308,6 +1376,19 @@ class MainWindow(QMainWindow):
         self.terminal.setAcceptRichText(True)
         layout.addWidget(self.terminal, 1)
         return frame
+
+    def _toggle_terminal_search(self) -> None:
+        visible = not self.terminal_search.isVisible()
+        self.terminal_search.setVisible(visible)
+        self.terminal_search_button.setText("×" if visible else "⌕")
+        self.terminal_search_button.setToolTip(
+            "Ocultar búsqueda en la terminal"
+            if visible
+            else "Mostrar búsqueda en la terminal"
+        )
+        if visible:
+            self.terminal_search.setFocus()
+            self.terminal_search.selectAll()
 
     def _toggle_terminal_fullscreen(self) -> None:
         if self._terminal_expanded:
@@ -1345,7 +1426,7 @@ class MainWindow(QMainWindow):
             self.showMaximized()
         else:
             self.showNormal()
-        sizes = self._terminal_splitter_sizes or [560, 315]
+        sizes = self._terminal_splitter_sizes or [490, 385]
         QTimer.singleShot(0, lambda: self.main_splitter.setSizes(sizes))
 
     def _build_tray(self) -> None:
@@ -3458,19 +3539,11 @@ class MainWindow(QMainWindow):
             else:
                 self.mode_label.setText("● DSN LISTO")
                 self.mode_label.setStyleSheet("color:#53DDF5; font-weight:800;")
-            self.sidebar_dsn_label.setText(
-                "DSN\n{}".format(
-                    dsn.replace("-", "-\u200b").replace("_", "_\u200b")
-                )
-            )
-            self.sidebar_dsn_label.setToolTip("DSN activo: {}".format(dsn))
-            self.subtitle.setText("Snapshot local con continuidad entre cargas de Impala")
+            self.mode_label.setToolTip("DSN activo: {}".format(dsn))
         else:
             self.mode_label.setText("● IMPALA SIN CONEXIÓN")
             self.mode_label.setStyleSheet("color:#FF796F; font-weight:800;")
-            self.sidebar_dsn_label.setText("DSN\nNo detectado")
-            self.sidebar_dsn_label.setToolTip("")
-            self.subtitle.setText("No se detectó un DSN ODBC de Impala")
+            self.mode_label.setToolTip("No se detectó un DSN ODBC de Impala")
 
     def _refresh_last_refresh(self) -> None:
         refresh = self.runtime.catalog.last_refresh(self._active_owner)

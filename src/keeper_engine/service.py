@@ -4,6 +4,7 @@ import uuid
 import threading
 import hashlib
 import json
+import re
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
@@ -178,6 +179,11 @@ class MaintenanceEngine:
         self._lock_heartbeat_stop = threading.Event()
         self._lock_heartbeat_thread: Optional[threading.Thread] = None
         self._distributed_lock_lost_reason = ""
+        # Local proof of locks acquired atomically by this engine instance.
+        # Impala ODBC drivers do not all expose SHOW TBLPROPERTIES with the
+        # same result shape, so lock ownership must not depend on immediately
+        # reading back metadata that Keeper just wrote successfully.
+        self._owned_distributed_locks: dict[str, str] = {}
         cancel_current = getattr(self.executor, "cancel_current", None)
         if callable(cancel_current):
             self.cancellation_token.register(self._cancel_active_sql)
@@ -1668,6 +1674,7 @@ class MaintenanceEngine:
         for attempt in range(2):
             execution_error: Optional[Exception] = None
             reused = False
+            created = False
             if self._distributed_lock_exists(lock_table, fresh=True):
                 observed = self._read_distributed_lock(lock_table, fresh=True)
                 reused = observed.get("keeper.job_id") == job_id
@@ -1696,11 +1703,25 @@ class MaintenanceEngine:
                     self.executor.execute(sql)
                 except Exception as error:
                     execution_error = error
-                observed = self._read_distributed_lock(lock_table, fresh=True)
-                if not observed and execution_error is not None:
-                    raise execution_error
+                    # Another workstation can win between SHOW TABLES and
+                    # CREATE TABLE. Read the winner before deciding whether
+                    # this is a conflict or a transient execution error.
+                    if not self._distributed_lock_exists(lock_table, fresh=True):
+                        raise
+                    observed = self._read_distributed_lock(lock_table, fresh=True)
+                else:
+                    # CREATE TABLE on the deterministic name is the atomic
+                    # lock acquisition. Trust that success instead of making
+                    # ownership depend on an ODBC-specific result layout.
+                    if not self._distributed_lock_exists(lock_table, fresh=True):
+                        raise TableLockedError(
+                            "Impala aceptó el candado, pero no confirmó su publicación"
+                        )
+                    observed = properties
+                    created = True
 
             if observed.get("keeper.job_id") == job_id:
+                self._owned_distributed_locks[lock_table.display] = job_id
                 self._start_distributed_lock_heartbeat(job_id, table, lock_table)
                 self._emit(
                     job_id,
@@ -1716,6 +1737,7 @@ class MaintenanceEngine:
                     {
                         "lock_table": lock_table.display,
                         "lease_minutes": self.LOCK_STALE_AFTER_SECONDS // 60,
+                        "atomic_create": created,
                     },
                 )
                 return
@@ -1742,7 +1764,9 @@ class MaintenanceEngine:
     ) -> bool:
         """Remove an expired lock only when no recreation assets ever appeared."""
 
-        if not self._distributed_lock_is_stale(observed):
+        stale = self._distributed_lock_is_stale(observed)
+        locally_finished = self._distributed_lock_job_finished_locally(observed)
+        if not stale and not locally_finished:
             return False
         holder_job_id = observed.get("keeper.job_id", "").strip()
         if not holder_job_id:
@@ -1776,9 +1800,11 @@ class MaintenanceEngine:
         # Re-read immediately before DROP. This closes the race where the owner
         # renews the lease while another workstation is inspecting the assets.
         latest = self._read_distributed_lock(lock_table, fresh=True)
-        if (
-            latest.get("keeper.job_id") != holder_job_id
-            or not self._distributed_lock_is_stale(latest)
+        if latest.get("keeper.job_id") != holder_job_id:
+            return False
+        if not (
+            self._distributed_lock_is_stale(latest)
+            or self._distributed_lock_job_finished_locally(latest)
         ):
             return False
         execute = getattr(self.executor, "execute_fresh", None)
@@ -1794,7 +1820,13 @@ class MaintenanceEngine:
             table,
             "orphan_lock_reclaimed",
             "WARNING",
-            "Candado huérfano vencido y sin activos parciales: liberado de forma segura",
+            (
+                "Candado de un trabajo local finalizado y sin activos parciales: "
+                "liberado de forma segura"
+                if locally_finished and not stale
+                else "Candado huérfano vencido y sin activos parciales: "
+                "liberado de forma segura"
+            ),
             {
                 "previous_job_id": holder_job_id,
                 "previous_actor": observed.get("keeper.actor", ""),
@@ -1803,6 +1835,36 @@ class MaintenanceEngine:
             },
         )
         return True
+
+    def _distributed_lock_job_finished_locally(
+        self,
+        observed: dict[str, str],
+    ) -> bool:
+        """Recognize this PC's inactive job without shortening live leases.
+
+        A failed or interrupted job can stop before it creates any recreation
+        asset.  The caller still verifies that only the original table exists
+        before reclaiming its lock, so recovery-required work with partial
+        assets remains protected.
+        """
+
+        if not self.journal:
+            return False
+        holder_job_id = observed.get("keeper.job_id", "").strip()
+        holder_computer = observed.get("keeper.computer", "").strip().casefold()
+        current_computer = (self.computer_name or "").strip().casefold()
+        if not holder_job_id or not current_computer or holder_computer != current_computer:
+            return False
+        job = self.journal.get_job(holder_job_id)
+        if not job:
+            return False
+        return str(job.get("status", "")) in {
+            JobStatus.SUCCEEDED.value,
+            JobStatus.FAILED.value,
+            JobStatus.INTERRUPTED.value,
+            JobStatus.RECOVERY_REQUIRED.value,
+            JobStatus.ROLLED_BACK.value,
+        }
 
     @classmethod
     def _distributed_lock_is_stale(
@@ -1854,6 +1916,12 @@ class MaintenanceEngine:
         table: QualifiedTable,
         observed: dict[str, str],
     ) -> TableLockedError:
+        if not observed.get("keeper.job_id"):
+            return TableLockedError(
+                "{} tiene un candado de Keeper cuya identidad no pudo leerse. "
+                "Keeper no lo elimina a ciegas; revise el detalle técnico o espere "
+                "la recuperación automática.".format(table.display)
+            )
         owner = observed.get("keeper.actor", "otro usuario")
         computer = observed.get("keeper.computer", "otro equipo")
         holder = observed.get("keeper.job_id", "desconocido")[:8]
@@ -1869,21 +1937,49 @@ class MaintenanceEngine:
         *,
         fresh: bool = False,
     ) -> dict[str, str]:
-        try:
-            query = (
-                getattr(self.executor, "query_fresh", None)
-                if fresh
-                else self.executor.query
-            )
-            if not callable(query):
-                query = self.executor.query
-            result = query("SHOW TBLPROPERTIES {}".format(lock_table.sql))
-        except Exception:
-            return {}
         properties: dict[str, str] = {}
-        for row in result.rows:
-            if len(row) >= 2 and row[0] is not None:
-                properties[str(row[0]).strip()] = "" if row[1] is None else str(row[1])
+        query = (
+            getattr(self.executor, "query_fresh", None)
+            if fresh
+            else self.executor.query
+        )
+        if not callable(query):
+            query = self.executor.query
+        # Different Cloudera/Impala ODBC versions expose table properties as
+        # key/value rows, DESCRIBE parameters, or only inside SHOW CREATE.
+        # Read all supported representations and merge the Keeper keys.
+        for sql in (
+            "SHOW TBLPROPERTIES {}".format(lock_table.sql),
+            "DESCRIBE FORMATTED {}".format(lock_table.sql),
+            "SHOW CREATE TABLE {}".format(lock_table.sql),
+        ):
+            try:
+                result = query(sql)
+            except Exception:
+                continue
+            properties.update(self._parse_distributed_lock_rows(result.rows))
+            if properties.get("keeper.job_id"):
+                break
+        return properties
+
+    @staticmethod
+    def _parse_distributed_lock_rows(rows) -> dict[str, str]:
+        properties: dict[str, str] = {}
+        assignment = re.compile(
+            r"['\"]?(keeper\.[a-z0-9_.-]+)['\"]?\s*[=:]\s*"
+            r"(?:['\"]([^'\"]*)['\"]|([^,\s\)]+))",
+            re.IGNORECASE,
+        )
+        for row in rows:
+            cells = tuple("" if value is None else str(value).strip() for value in row)
+            for index, cell in enumerate(cells):
+                key = cell.strip("`'\" ").rstrip(":").casefold()
+                if key.startswith("keeper.") and index + 1 < len(cells):
+                    properties[key] = cells[index + 1].strip("'\" ")
+                for match in assignment.finditer(cell):
+                    properties[match.group(1).casefold()] = (
+                        match.group(2) if match.group(2) is not None else match.group(3)
+                    )
         return properties
 
     def _start_distributed_lock_heartbeat(
@@ -1902,7 +1998,12 @@ class MaintenanceEngine:
             while not self._lock_heartbeat_stop.wait(self.LOCK_HEARTBEAT_SECONDS):
                 try:
                     observed = self._read_distributed_lock(lock_table, fresh=True)
-                    if observed.get("keeper.job_id") != job_id:
+                    locally_owned = (
+                        self._owned_distributed_locks.get(lock_table.display) == job_id
+                    )
+                    if observed.get("keeper.job_id") not in {job_id, ""} or (
+                        not observed and not locally_owned
+                    ):
                         reason = (
                             "Keeper perdió la propiedad del candado distribuido de {}"
                             .format(table.display)
@@ -2060,12 +2161,19 @@ class MaintenanceEngine:
         if not bool(getattr(self.executor, "supports_distributed_lock", False)):
             return
         lock_table = self._distributed_lock_table(table)
-        observed = self._read_distributed_lock(lock_table, fresh=True)
-        if not observed:
+        locally_owned = self._owned_distributed_locks.get(lock_table.display) == job_id
+        if not self._distributed_lock_exists(lock_table, fresh=True):
+            self._owned_distributed_locks.pop(lock_table.display, None)
             return
-        if observed.get("keeper.job_id") != job_id:
+        observed = self._read_distributed_lock(lock_table, fresh=True)
+        observed_job_id = observed.get("keeper.job_id", "")
+        if observed_job_id and observed_job_id != job_id:
             raise TableLockedError(
                 "Keeper no elimina un bloqueo distribuido que pertenece a otro trabajo"
+            )
+        if not observed_job_id and not locally_owned:
+            raise TableLockedError(
+                "Keeper no elimina un candado sin identidad que no adquirió esta instancia"
             )
         execution_error: Optional[Exception] = None
         try:
@@ -2087,6 +2195,7 @@ class MaintenanceEngine:
             raise TableLockedError(
                 "La operación terminó, pero Impala no confirmó la liberación del bloqueo"
             ) from execution_error
+        self._owned_distributed_locks.pop(lock_table.display, None)
         self._emit(
             job_id,
             table,
