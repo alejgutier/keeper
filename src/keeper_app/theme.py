@@ -420,6 +420,48 @@ QPushButton[conflict="true"]:hover { background: #4A3078; }
     border: 1px solid #CAD6DB;
     border-radius: 12px;
 }
+#CatalogStack, #CatalogEmptyState {
+    background: #FFFFFF;
+    border: none;
+}
+#CatalogEmptyMark {
+    color: #07131F;
+    background: #31D7F4;
+    border: 1px solid #19BBD7;
+    border-radius: 15px;
+    font-size: 23px;
+    font-weight: 900;
+}
+#CatalogEmptyTitle {
+    color: #102433;
+    font-size: 19px;
+    font-weight: 850;
+}
+#CatalogEmptyContext {
+    color: #087D94;
+    font-family: "Cascadia Mono", "Consolas";
+    font-size: 11px;
+    font-weight: 800;
+}
+#CatalogEmptyDetail {
+    color: #657782;
+    font-size: 11px;
+}
+#CatalogEmptyRetry {
+    color: #07131F;
+    background: #31D7F4;
+    border: 1px solid #19BBD7;
+    border-radius: 8px;
+    min-height: 32px;
+    padding: 0 14px;
+    font-weight: 850;
+}
+#CatalogEmptyRetry:hover { background: #74E8F8; }
+#CatalogEmptyRetry:disabled {
+    color: #7D8A90;
+    background: #E3EBED;
+    border-color: #CFDADD;
+}
 QTableWidget {
     background: #FFFFFF;
     alternate-background-color: #F8FAFA;

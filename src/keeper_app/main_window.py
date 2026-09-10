@@ -966,7 +966,12 @@ class MainWindow(QMainWindow):
         table_layout = QVBoxLayout(table_shell)
         table_layout.setContentsMargins(0, 0, 0, 0)
         table_layout.setSpacing(0)
-        table_layout.addWidget(self.table, 1)
+        self.catalog_stack = QStackedWidget()
+        self.catalog_stack.setObjectName("CatalogStack")
+        self.catalog_stack.addWidget(self.table)
+        self.catalog_empty_state = self._build_catalog_empty_state()
+        self.catalog_stack.addWidget(self.catalog_empty_state)
+        table_layout.addWidget(self.catalog_stack, 1)
         command_bar = QFrame()
         command_bar.setObjectName("CommandBar")
         command_bar.setLayout(actions)
@@ -987,6 +992,66 @@ class MainWindow(QMainWindow):
             )
         )
         return page
+
+    def _build_catalog_empty_state(self) -> QWidget:
+        state = QFrame()
+        state.setObjectName("CatalogEmptyState")
+        layout = QVBoxLayout(state)
+        layout.setContentsMargins(28, 22, 28, 22)
+        layout.setSpacing(8)
+        layout.addStretch(1)
+
+        mark = QLabel()
+        mark.setObjectName("CatalogEmptyMark")
+        mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        mark.setFixedSize(54, 54)
+        mark_pixmap = QPixmap(
+            str(Path(__file__).parent / "resources" / "keeper.svg")
+        )
+        if mark_pixmap.isNull():
+            mark.setText("K/")
+        else:
+            mark.setPixmap(
+                mark_pixmap.scaled(
+                    42,
+                    42,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+        layout.addWidget(mark, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        self.catalog_empty_title = QLabel("Sin información para este DSN")
+        self.catalog_empty_title.setObjectName("CatalogEmptyTitle")
+        self.catalog_empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.catalog_empty_title)
+
+        self.catalog_empty_context = QLabel()
+        self.catalog_empty_context.setObjectName("CatalogEmptyContext")
+        self.catalog_empty_context.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.catalog_empty_context)
+
+        self.catalog_empty_detail = QLabel()
+        self.catalog_empty_detail.setObjectName("CatalogEmptyDetail")
+        self.catalog_empty_detail.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.catalog_empty_detail.setWordWrap(True)
+        self.catalog_empty_detail.setMaximumWidth(620)
+        layout.addWidget(
+            self.catalog_empty_detail, 0, Qt.AlignmentFlag.AlignHCenter
+        )
+
+        self.catalog_empty_retry = QPushButton("Reintentar sincronización")
+        self.catalog_empty_retry.setObjectName("CatalogEmptyRetry")
+        self.catalog_empty_retry.setIcon(_operation_icon("sync", "#07131F", 20))
+        self.catalog_empty_retry.setIconSize(QSize(18, 18))
+        self.catalog_empty_retry.clicked.connect(
+            lambda checked=False: self.refresh_catalog(manual=True)
+        )
+        layout.addWidget(
+            self.catalog_empty_retry, 0, Qt.AlignmentFlag.AlignHCenter
+        )
+        layout.addStretch(1)
+        return state
 
     def _build_command_deck(self) -> QWidget:
         deck = QFrame()
@@ -1883,7 +1948,10 @@ class MainWindow(QMainWindow):
         self._append_terminal(
             "SUCCESS", "ODBC", "DSN activo cambiado a {}".format(selected)
         )
-        self._refresh_mode_status()
+        # Hide the previous source immediately.  The newly selected DSN only
+        # earns a visible catalog after its own query succeeds.
+        self._populate_owners(self._active_owner)
+        self.refresh_views()
         self.statusBar().showMessage(
             "Validando {} con el usuario {}…".format(selected, self._active_owner)
         )
@@ -1891,16 +1959,21 @@ class MainWindow(QMainWindow):
 
     def _populate_owners(self, preferred: str = "") -> None:
         current = (preferred or self._active_owner).strip()
-        owners = list(self.runtime.catalog.owners())
-        if current and current.casefold() not in {value.casefold() for value in owners}:
+        owners_by_key = {}
+        for raw_owner in self.runtime.catalog.owners(
+            self.runtime.settings.impala.dsn
+        ):
+            clean_owner = raw_owner.strip()
+            if clean_owner:
+                owners_by_key.setdefault(clean_owner.casefold(), clean_owner)
+        owners = list(owners_by_key.values())
+        if current and current.casefold() not in owners_by_key:
             owners.append(current)
         owners.sort(key=str.casefold)
         self.owner_combo.blockSignals(True)
         self.owner_combo.clear()
         for owner in owners:
             self.owner_combo.addItem(owner, owner)
-        if owners:
-            self.owner_combo.insertSeparator(self.owner_combo.count())
         self.owner_combo.addItem("＋ Consultar otro usuario…", self.OTHER_USER)
         index = self.owner_combo.findData(current)
         self.owner_combo.setCurrentIndex(index if index >= 0 else 0)
@@ -1935,9 +2008,68 @@ class MainWindow(QMainWindow):
         if not owner:
             return []
         try:
-            return self.runtime.catalog.list_for_owner(owner)
+            return self.runtime.catalog.list_for_owner(
+                owner,
+                self.runtime.settings.impala.dsn,
+            )
         except InvalidIdentifierError:
             return []
+
+    def _catalog_source_state(self, owner: Optional[str] = None) -> tuple[str, dict]:
+        """Describe whether the active owner/DSN has a trustworthy snapshot."""
+        scoped_owner = (owner or self._active_owner).strip()
+        dsn = self.runtime.settings.impala.dsn.strip()
+        if not dsn:
+            return "no_dsn", {}
+        refresh = self.runtime.catalog.last_refresh(scoped_owner) or {}
+        if not refresh:
+            return "unverified", refresh
+        expected = dsn.casefold()
+        snapshot_dsn = str(refresh.get("snapshot_dsn") or "").strip().casefold()
+        checked_dsn = str(refresh.get("checked_dsn") or "").strip().casefold()
+        if refresh.get("status") == "unavailable" and checked_dsn == expected:
+            return "failed", refresh
+        if snapshot_dsn != expected:
+            return "mismatch", refresh
+        if int(refresh.get("row_count") or 0) == 0:
+            return "empty", refresh
+        return "ready", refresh
+
+    def _show_catalog_source_state(self, state: str) -> None:
+        if not hasattr(self, "catalog_stack"):
+            return
+        dsn = self.runtime.settings.impala.dsn.strip() or "sin configurar"
+        owner = self._active_owner.strip() or self.runtime.pc_username
+        self.catalog_empty_context.setText(
+            "DSN ODBC · {}    |    USUARIO · {}".format(dsn, owner)
+        )
+        if state == "no_dsn":
+            title = "No hay un DSN ODBC de Impala configurado"
+            detail = (
+                "Keeper no mostrará información hasta que detecte una conexión de "
+                "Impala válida."
+            )
+        elif state == "failed":
+            title = "Sin información para el DSN {}".format(dsn)
+            detail = (
+                "Keeper no pudo conectar o consultar este DSN. La lista se mantiene "
+                "vacía para no confundirla con un snapshot de otra conexión."
+            )
+        elif state == "empty":
+            title = "No se encontraron tablas para este usuario"
+            detail = (
+                "El DSN {} respondió correctamente, pero la carga central no devolvió "
+                "tablas cuyo autor sea {}."
+            ).format(dsn, owner)
+        else:
+            title = "Sin información para el DSN {}".format(dsn)
+            detail = (
+                "Todavía no existe un snapshot validado para esta combinación de "
+                "usuario y DSN. Sincronice Impala para consultar la fuente correcta."
+            )
+        self.catalog_empty_title.setText(title)
+        self.catalog_empty_detail.setText(detail)
+        self.catalog_stack.setCurrentWidget(self.catalog_empty_state)
 
     def _owner_selected(self, index: int) -> None:
         selected = str(self.owner_combo.itemData(index) or "").strip()
@@ -1955,7 +2087,10 @@ class MainWindow(QMainWindow):
             self._populate_owners(self._active_owner)
             return
         try:
-            self.runtime.catalog.list_for_owner(selected)
+            self.runtime.catalog.list_for_owner(
+                selected,
+                self.runtime.settings.impala.dsn,
+            )
         except (InvalidIdentifierError, OSError, ValueError) as error:
             self._append_terminal("ERROR", "Usuario", str(error))
             QMessageBox.warning(self, "Usuario no válido", str(error))
@@ -2009,7 +2144,13 @@ class MainWindow(QMainWindow):
     def _refresh_table(self) -> None:
         if not hasattr(self, "table"):
             return
-        entries = self._visible_entries()
+        source_state, _ = self._catalog_source_state()
+        if source_state == "ready":
+            self.catalog_stack.setCurrentWidget(self.table)
+            entries = self._visible_entries()
+        else:
+            self._show_catalog_source_state(source_state)
+            entries = []
         active_table = ""
         if self.table.currentRow() >= 0 and self.table.item(self.table.currentRow(), 1):
             active_table = self._table_name_at_row(self.table.currentRow())
@@ -2140,7 +2281,10 @@ class MainWindow(QMainWindow):
 
     def _update_metrics(self, entries: Iterable[CatalogEntry]) -> None:
         try:
-            rows = self.runtime.catalog.list_for_owner(self._active_owner)
+            rows = self.runtime.catalog.list_for_owner(
+                self._active_owner,
+                self.runtime.settings.impala.dsn,
+            )
         except InvalidIdentifierError:
             rows = list(entries)
         risk_start = self.runtime.settings.risk_window_start_day
@@ -3177,6 +3321,14 @@ class MainWindow(QMainWindow):
                 "Catálogo",
                 "Se rechazó una carga modificada sin una nueva fecha de medición",
             )
+        elif status == "empty":
+            self._append_terminal(
+                "SUCCESS",
+                "Catálogo",
+                "El DSN respondió correctamente; no se encontraron tablas para {}".format(
+                    self._sync_owner
+                ),
+            )
         else:
             self._append_terminal(
                 "SUCCESS", "Catálogo", "Snapshot actualizado: {} tablas".format(count)
@@ -3229,9 +3381,10 @@ class MainWindow(QMainWindow):
             ),
         )
         self._append_terminal("WARNING", "Continuidad local", failure.message)
-        self._refresh_mode_status()
-        self._refresh_last_refresh()
-        local_status = "usando copia local" if local_count else "sin copia local"
+        self.refresh_views()
+        local_status = (
+            "snapshot retenido pero oculto" if local_count else "sin snapshot previo"
+        )
         self.statusBar().showMessage(
             "{} · {}".format(failure.title, local_status), 10000
         )
@@ -3242,9 +3395,10 @@ class MainWindow(QMainWindow):
             self.tray.showMessage(
                 "Keeper · {}".format(failure.title),
                 (
-                    "No se actualizó el catálogo. Keeper conserva la copia local."
+                    "No se actualizó el catálogo. El snapshot retenido permanecerá "
+                    "oculto hasta validar este DSN."
                     if local_count
-                    else "No se actualizó el catálogo y todavía no hay una copia local."
+                    else "No se actualizó el catálogo y la lista permanecerá vacía."
                 ),
                 QSystemTrayIcon.MessageIcon.Warning,
                 12000,
@@ -3279,6 +3433,8 @@ class MainWindow(QMainWindow):
         self.refresh_button.setEnabled(not busy)
         self.owner_combo.setEnabled(not busy)
         self.dsn_combo.setEnabled(not busy)
+        if hasattr(self, "catalog_empty_retry"):
+            self.catalog_empty_retry.setEnabled(not busy)
         if hasattr(self, "recovery_button"):
             self.recovery_button.setEnabled(
                 not busy
@@ -3290,17 +3446,11 @@ class MainWindow(QMainWindow):
         if busy:
             self.statusBar().showMessage("Procesando…")
             return
-        refresh = self.runtime.catalog.last_refresh(self._active_owner) or {}
-        if (
-            self.runtime.settings.impala_ready
-            and refresh.get("status") == "unavailable"
-        ):
-            suffix = (
-                "usando el último snapshot"
-                if self.runtime.catalog.count(self._active_owner)
-                else "sin snapshot previo"
+        source_state, _ = self._catalog_source_state()
+        if self.runtime.settings.impala_ready and source_state == "failed":
+            self.statusBar().showMessage(
+                "Impala no disponible · la lista del DSN activo permanece vacía"
             )
-            self.statusBar().showMessage("Impala no disponible · {}".format(suffix))
         else:
             self.statusBar().showMessage("Keeper listo")
 
@@ -4185,50 +4335,68 @@ class MainWindow(QMainWindow):
         return "{} d {}".format(days, clock) if days else clock
 
     def _refresh_mode_status(self) -> None:
-        if self.runtime.settings.impala_ready:
-            dsn = self.runtime.settings.impala.dsn
-            refresh = self.runtime.catalog.last_refresh(self._active_owner) or {}
-            if refresh.get("status") == "unavailable":
-                self.mode_label.setText("● IMPALA NO DISPONIBLE")
-                self.mode_label.setStyleSheet("color:#FFBE55; font-weight:800;")
-            elif refresh:
-                self.mode_label.setText("● IMPALA DISPONIBLE")
-                self.mode_label.setStyleSheet("color:#49D9A8; font-weight:800;")
-            else:
-                self.mode_label.setText("● DSN LISTO")
-                self.mode_label.setStyleSheet("color:#53DDF5; font-weight:800;")
-            self.mode_label.setToolTip("DSN activo: {}".format(dsn))
-        else:
+        dsn = self.runtime.settings.impala.dsn.strip()
+        state, _ = self._catalog_source_state()
+        if state == "no_dsn" or not self.runtime.settings.impala_ready:
             self.mode_label.setText("● IMPALA SIN CONEXIÓN")
             self.mode_label.setStyleSheet("color:#FF796F; font-weight:800;")
             self.mode_label.setToolTip("No se detectó un DSN ODBC de Impala")
+            return
+        if state == "failed":
+            self.mode_label.setText("● IMPALA NO DISPONIBLE")
+            self.mode_label.setStyleSheet("color:#FFBE55; font-weight:800;")
+            tooltip = "El DSN {} no conectó o no pudo completar la consulta".format(dsn)
+        elif state in {"ready", "empty"}:
+            self.mode_label.setText("● IMPALA DISPONIBLE")
+            self.mode_label.setStyleSheet("color:#49D9A8; font-weight:800;")
+            tooltip = "DSN validado: {}".format(dsn)
+        else:
+            self.mode_label.setText("● DSN SIN VALIDAR")
+            self.mode_label.setStyleSheet("color:#53DDF5; font-weight:800;")
+            tooltip = "DSN activo pendiente de sincronización: {}".format(dsn)
+        self.mode_label.setToolTip(tooltip)
 
     def _refresh_last_refresh(self) -> None:
-        refresh = self.runtime.catalog.last_refresh(self._active_owner)
-        if refresh:
-            status = {
-                "initialized": "carga inicial",
-                "advanced": "carga nueva",
-                "unchanged": "esperando carga nueva",
-                "rejected_stale": "carga antigua rechazada",
-                "rejected_mutation": "carga inconsistente",
-                "unavailable": "Impala no disponible · copia local",
-            }.get(refresh.get("status"), "snapshot válido")
-            measured_at = self._short_datetime(str(refresh.get("measured_at") or ""))
-            if refresh.get("status") == "unavailable" and not measured_at:
-                self.last_refresh_label.setText("Impala no disponible\nSin snapshot local")
-            else:
-                self.last_refresh_label.setText(
-                    "Snapshot: {}\n{} · {} tablas".format(
-                        measured_at,
-                        status,
-                        refresh.get(
-                            "row_count", self.runtime.catalog.count(self._active_owner)
-                        ),
-                    )
+        dsn = self.runtime.settings.impala.dsn.strip() or "sin configurar"
+        state, refresh = self._catalog_source_state()
+        if state == "no_dsn":
+            self.last_refresh_label.setText("Sin DSN de Impala")
+            return
+        if state == "failed":
+            self.last_refresh_label.setText(
+                "DSN: {}\nSin información visible".format(dsn)
+            )
+            return
+        if state in {"mismatch", "unverified"}:
+            self.last_refresh_label.setText(
+                "DSN: {}\nPendiente de sincronización".format(dsn)
+            )
+            return
+        measured_at = self._short_datetime(str(refresh.get("measured_at") or ""))
+        if state == "empty":
+            self.last_refresh_label.setText(
+                "Snapshot: {}\nSin tablas para {}".format(
+                    measured_at or "validado", self._active_owner
                 )
-        else:
-            self.last_refresh_label.setText("Sin snapshot local")
+            )
+            return
+        status = {
+            "initialized": "carga inicial",
+            "advanced": "carga nueva",
+            "unchanged": "esperando carga nueva",
+            "rejected_stale": "carga antigua rechazada",
+            "rejected_mutation": "carga inconsistente",
+        }.get(refresh.get("status"), "snapshot válido")
+        self.last_refresh_label.setText(
+            "Snapshot: {}\n{} · {} tablas".format(
+                measured_at,
+                status,
+                refresh.get(
+                    "row_count",
+                    self.runtime.catalog.count(self._active_owner, dsn),
+                ),
+            )
+        )
 
     def open_settings(self) -> None:
         self._open_settings_dialog(reminders_only=False)
@@ -4260,7 +4428,13 @@ class MainWindow(QMainWindow):
 
     def _start_scheduler(self) -> None:
         refresh = self.runtime.catalog.last_refresh(self._active_owner)
-        if refresh and refresh.get("checked_at"):
+        checked_dsn = str((refresh or {}).get("checked_dsn") or "").strip()
+        active_dsn = self.runtime.settings.impala.dsn.strip()
+        if (
+            refresh
+            and refresh.get("checked_at")
+            and checked_dsn.casefold() == active_dsn.casefold()
+        ):
             self._last_sync_attempt_at = local_datetime(refresh["checked_at"])
         self.scheduler = QTimer(self)
         self.scheduler.setInterval(30_000)
@@ -4304,6 +4478,10 @@ class MainWindow(QMainWindow):
             self._start_backup_cleanup()
             return
         refresh = self.runtime.catalog.last_refresh(self._active_owner)
+        checked_dsn = str((refresh or {}).get("checked_dsn") or "").strip()
+        active_dsn = self.runtime.settings.impala.dsn.strip()
+        if checked_dsn.casefold() != active_dsn.casefold():
+            refresh = None
         needs_refresh = catalog_refresh_due(
             now,
             self.runtime.settings.refresh_times,

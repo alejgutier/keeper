@@ -158,9 +158,10 @@ def catalog_failure_message(
     if local_count:
         snapshot = measured_at.replace("T", " ")[:19] if measured_at else "último disponible"
         continuity = (
-            "Keeper continuará mostrando la copia local de {} tabla(s), correspondiente a {}. "
-            "No se perdió información y se reintentará automáticamente en aproximadamente "
-            "10 minutos."
+            "Keeper conservó internamente la copia local de {} tabla(s), correspondiente a {}, "
+            "pero la mantendrá oculta hasta validar el DSN activo. Así no se mostrará información "
+            "de otra conexión como si perteneciera al DSN seleccionado. Se reintentará "
+            "automáticamente en aproximadamente 10 minutos."
         ).format(local_count, snapshot)
     else:
         continuity = (

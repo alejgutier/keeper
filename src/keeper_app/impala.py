@@ -90,10 +90,12 @@ class ImpalaCatalogSynchronizer:
         executor: DbApiExecutor,
         store: LocalCatalogStore,
         source_table: str,
+        source_dsn: str,
     ) -> None:
         self.executor = executor
         self.store = store
         self.source_table = QualifiedTable.parse(source_table)
+        self.source_dsn = validate_impala_dsn(source_dsn)
 
     def refresh(
         self,
@@ -108,59 +110,61 @@ class ImpalaCatalogSynchronizer:
             # SQLExecDirect and does not bind ``?`` markers reliably. Render a
             # validated principal as an escaped SQL literal instead.
             result = self.executor.query(self.snapshot_sql(requested_owner))
-        except Exception as error:
-            self.store.record_refresh_failure(str(error), owner=requested_owner)
-            raise
-        if progress_sink:
-            progress_sink(2, "Consulta central recibida")
-        columns = self._result_columns(result.columns)
-        measurement_values = [
-            str(row[columns["measured_at"]]).strip()
-            for row in result.rows
-            if row[columns["measured_at"]] is not None
-        ]
-        measured_at = (
-            max(measurement_values)
-            if measurement_values
-            else ""
-        )
-        if not measured_at:
-            raise RuntimeError(
-                "La carga central no devolvió una fecha de medición; "
-                "se conservó el snapshot local"
-            )
-        entries: List[CatalogEntry] = []
-        for row in result.rows:
-            raw_table_name = row[columns["table_name"]]
-            raw_owner = row[columns["owner"]]
-            if raw_table_name is None or raw_owner is None:
-                continue
-            table_name = str(raw_table_name).strip()
-            row_owner = str(raw_owner).strip()
-            if not table_name or not row_owner:
-                continue
-            entries.append(
-                CatalogEntry(
-                    table_name=table_name,
-                    owner=row_owner,
-                    age_days=int(row[columns["age_days"]] or 0),
-                    size_gb=float(row[columns["size_gb"]] or 0),
-                    file_format=str(row[columns["file_format"]] or "").upper(),
-                    is_partitioned=self._as_bool(row[columns["is_partitioned"]]),
-                    stats_state=self._stats_state(row[columns["stats_state"]]),
-                    measured_at=(
-                        str(row[columns["measured_at"]]).strip() or measured_at
-                    ),
+            if progress_sink:
+                progress_sink(2, "Consulta central recibida")
+            columns = self._result_columns(result.columns)
+            measurement_values = [
+                str(row[columns["measured_at"]]).strip()
+                for row in result.rows
+                if row[columns["measured_at"]] is not None
+            ]
+            measured_at = max(measurement_values) if measurement_values else ""
+            if not measured_at:
+                raise RuntimeError(
+                    "La carga central no devolvió una fecha de medición válida"
                 )
+            entries: List[CatalogEntry] = []
+            for row in result.rows:
+                raw_table_name = row[columns["table_name"]]
+                raw_owner = row[columns["owner"]]
+                if raw_table_name is None or raw_owner is None:
+                    continue
+                table_name = str(raw_table_name).strip()
+                row_owner = str(raw_owner).strip()
+                if not table_name or not row_owner:
+                    continue
+                entries.append(
+                    CatalogEntry(
+                        table_name=table_name,
+                        owner=row_owner,
+                        age_days=int(row[columns["age_days"]] or 0),
+                        size_gb=float(row[columns["size_gb"]] or 0),
+                        file_format=str(row[columns["file_format"]] or "").upper(),
+                        is_partitioned=self._as_bool(
+                            row[columns["is_partitioned"]]
+                        ),
+                        stats_state=self._stats_state(row[columns["stats_state"]]),
+                        measured_at=(
+                            str(row[columns["measured_at"]]).strip() or measured_at
+                        ),
+                    )
+                )
+            if progress_sink:
+                progress_sink(3, "Conciliando snapshot y ajustes locales")
+            self.store.replace_snapshot(
+                entries,
+                measured_at,
+                owner=requested_owner,
+                allow_empty=True,
+                source_dsn=self.source_dsn,
             )
-        if progress_sink:
-            progress_sink(3, "Conciliando snapshot y ajustes locales")
-        self.store.replace_snapshot(
-            entries,
-            measured_at,
-            owner=requested_owner,
-            allow_empty=True,
-        )
+        except Exception as error:
+            self.store.record_refresh_failure(
+                str(error),
+                owner=requested_owner,
+                source_dsn=self.source_dsn,
+            )
+            raise
         if progress_sink:
             progress_sink(4, "Snapshot local confirmado")
         return len(entries)
@@ -297,4 +301,9 @@ def build_impala_services(
     store: LocalCatalogStore,
 ) -> tuple[DbApiExecutor, ImpalaCatalogSynchronizer]:
     executor = DbApiExecutor(OdbcConnectionFactory(settings))
-    return executor, ImpalaCatalogSynchronizer(executor, store, settings.source_table)
+    return executor, ImpalaCatalogSynchronizer(
+        executor,
+        store,
+        settings.source_table,
+        settings.dsn,
+    )

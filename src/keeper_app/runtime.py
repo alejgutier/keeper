@@ -283,8 +283,9 @@ class KeeperRuntime:
         return results
 
     def _catalog_entry(self, table_name: str) -> CatalogEntry:
-        for owner in self.catalog.owners():
-            for entry in self.catalog.list_for_owner(owner):
+        active_dsn = self.settings.impala.dsn
+        for owner in self.catalog.owners(active_dsn):
+            for entry in self.catalog.list_for_owner(owner, active_dsn):
                 if entry.table_name.casefold() == table_name.casefold():
                     return entry
         return CatalogEntry(
