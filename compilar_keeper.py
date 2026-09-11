@@ -13,6 +13,7 @@ import importlib.util
 import os
 import platform
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -396,6 +397,25 @@ def validate_executable(executable: Path) -> Tuple[int, str]:
     return size, digest.hexdigest()
 
 
+def cleanup_staging_directory(directory: Path) -> bool:
+    """Remove staging without turning a valid build into a failure.
+
+    On Python 3.9 for Windows, ``TemporaryDirectory`` may recurse indefinitely
+    through its permission-recovery callback when Defender or a corporate
+    antivirus still has a PyInstaller artifact open. The published executable
+    is outside this directory, so cleanup is intentionally best effort.
+    """
+
+    if not directory.exists():
+        return True
+    try:
+        # ``ignore_errors`` avoids tempfile's recursive reset-permissions path.
+        shutil.rmtree(str(directory), ignore_errors=True)
+    except (OSError, RecursionError):
+        return False
+    return not directory.exists()
+
+
 def compile_keeper(metadata: BuildMetadata) -> Tuple[Path, int, str, Path]:
     print("\n[1/6] Validando el equipo y las dependencias...")
     validate_machine()
@@ -418,10 +438,13 @@ def compile_keeper(metadata: BuildMetadata) -> Tuple[Path, int, str, Path]:
     log_stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     log_path = build_root / "logs" / "compilacion_{}.log.txt".format(log_stamp)
 
-    with tempfile.TemporaryDirectory(
-        prefix="keeper-pyinstaller-", dir=str(build_root)
-    ) as temporary_name:
-        temporary = Path(temporary_name)
+    # Avoid TemporaryDirectory here. Its Python 3.9 cleanup can fail recursively
+    # on Windows when security software briefly retains a generated file.
+    temporary = Path(
+        tempfile.mkdtemp(prefix="keeper-pyinstaller-", dir=str(build_root))
+    )
+    cleanup_warning = ""
+    try:
         icon_path = generate_windows_icon(temporary / "branding")
         version_file = write_windows_version_file(metadata, temporary / "metadata")
 
@@ -461,12 +484,22 @@ def compile_keeper(metadata: BuildMetadata) -> Tuple[Path, int, str, Path]:
             raise
         if final_size != size or final_digest != digest:
             raise BuildError("El Keeper.exe publicado no coincide con el validado.")
+    finally:
+        if not cleanup_staging_directory(temporary):
+            cleanup_warning = (
+                "Windows no permitió limpiar la carpeta temporal {}. "
+                "Keeper.exe no se afecta; puede eliminar esa carpeta manualmente "
+                "cuando el antivirus termine de revisarla."
+            ).format(temporary)
+            print("\nADVERTENCIA: {}".format(cleanup_warning))
 
     with log_path.open("a", encoding="utf-8") as log:
         log.write("\nResultado validado: {}\n".format(final_executable))
         log.write("Tamaño: {} bytes\n".format(size))
         log.write("SHA-256: {}\n".format(digest))
         log.write("Autoejecución: no\n")
+        if cleanup_warning:
+            log.write("ADVERTENCIA: {}\n".format(cleanup_warning))
 
     return final_executable, size, digest, log_path
 

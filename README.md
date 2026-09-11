@@ -109,6 +109,10 @@ El comando opcional `python compilar_keeper.py --check` comprueba el equipo sin 
 asistente exige CPython 3.9.12 de 64 bits, valida la cabecera PE, el tamaño y el SHA-256 del
 resultado, y no ejecuta `Keeper.exe` al terminar.
 
+Si el antivirus corporativo conserva temporalmente bloqueado algún archivo de trabajo, el
+asistente puede dejar una carpeta `build/keeper-pyinstaller-*` y mostrar su ruta como advertencia.
+Esto no invalida ni elimina el `Keeper.exe` que ya fue validado y publicado en `dist`.
+
 `--onefile` significa que el archivo entregable es uno solo. Al abrirlo, PyInstaller extrae sus
 componentes de forma temporal en una carpeta `%TEMP%\_MEI...` y los elimina al cerrar; no aparece
 un ZIP para el usuario ni se requiere ejecutar un segundo archivo. El splash propio de Keeper se
