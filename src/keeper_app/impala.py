@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import re
-import random
 from typing import Callable, Dict, List, Optional
 
 from keeper_engine import CatalogEntry, DbApiExecutor, LocalCatalogStore, QualifiedTable
@@ -47,11 +46,17 @@ def discover_impala_dsns() -> tuple[str, ...]:
 
 
 def choose_impala_dsn(candidates: tuple[str, ...]) -> str:
-    """Prefer production; otherwise choose one available Impala profile."""
+    """Choose a DSN only when the automatic decision is unambiguous.
+
+    The corporate production profile always wins.  A sole alternative is also
+    safe to select automatically.  When several non-preferred profiles exist,
+    return an empty value so the UI requires an explicit user decision instead
+    of silently targeting an arbitrary Impala environment.
+    """
     for candidate in candidates:
         if candidate.casefold() == PREFERRED_DSN.casefold():
             return candidate
-    return random.SystemRandom().choice(candidates) if candidates else ""
+    return candidates[0] if len(candidates) == 1 else ""
 
 
 def validate_impala_dsn(value: str) -> str:

@@ -80,8 +80,17 @@ class KeeperRuntime:
         }
         selected_dsn = discovered_by_name.get(configured_dsn.casefold())
         if not selected_dsn:
-            selected_dsn = choose_impala_dsn(self.impala_dsns)
-        if selected_dsn and self.settings.impala.dsn != selected_dsn:
+            # Keep a manually configured DSN only when discovery returned no
+            # profiles at all (some managed Windows installations restrict the
+            # ODBC registry enumeration).  If profiles were found, select only
+            # an unambiguous candidate; multiple non-preferred DSNs require the
+            # user to choose one explicitly in Keeper.
+            selected_dsn = (
+                choose_impala_dsn(self.impala_dsns)
+                if self.impala_dsns
+                else configured_dsn
+            )
+        if self.settings.impala.dsn != selected_dsn:
             self.settings.impala.dsn = selected_dsn
             settings_changed = True
         if settings_changed:

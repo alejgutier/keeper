@@ -549,6 +549,16 @@ class MainWindow(QMainWindow):
         self._build_tray()
         self._load_terminal_history()
         self._populate_dsns()
+        if not self.runtime.settings.impala_ready and len(self.runtime.impala_dsns) > 1:
+            self._append_terminal(
+                "WARNING",
+                "ODBC",
+                "Se detectaron varios DSN de Impala. Seleccione explícitamente uno "
+                "en la barra lateral para continuar.",
+            )
+            self.statusBar().showMessage(
+                "Seleccione el DSN de Impala que desea utilizar", 10_000
+            )
         self._populate_owners(self.runtime.pc_username)
         self.refresh_views()
         self._start_scheduler()
@@ -2007,6 +2017,8 @@ class MainWindow(QMainWindow):
         self.dsn_combo.blockSignals(True)
         self.dsn_combo.clear()
         if candidates:
+            if not current:
+                self.dsn_combo.addItem("Seleccione un DSN…", "")
             for dsn in candidates:
                 self.dsn_combo.addItem(dsn, dsn)
             index = self.dsn_combo.findData(current)
@@ -2210,11 +2222,19 @@ class MainWindow(QMainWindow):
             "DSN ODBC · {}    |    USUARIO · {}".format(dsn, owner)
         )
         if state == "no_dsn":
-            title = "No hay un DSN ODBC de Impala configurado"
-            detail = (
-                "Keeper no mostrará información hasta que detecte una conexión de "
-                "Impala válida."
-            )
+            if len(self.runtime.impala_dsns) > 1:
+                title = "Seleccione el DSN ODBC de Impala"
+                detail = (
+                    "Keeper encontró varias conexiones y no elegirá un entorno por "
+                    "usted. Seleccione el DSN correcto en la barra lateral para "
+                    "habilitar la sincronización y las operaciones."
+                )
+            else:
+                title = "No hay un DSN ODBC de Impala configurado"
+                detail = (
+                    "Keeper no mostrará información hasta que detecte una conexión de "
+                    "Impala válida."
+                )
         elif state == "failed":
             title = "Sin información para el DSN {}".format(dsn)
             detail = (
@@ -3470,7 +3490,10 @@ class MainWindow(QMainWindow):
                 + counts.get("canceling", 0)
             )
             self.dsn_combo.setEnabled(
-                bool(self.runtime.settings.impala.dsn)
+                bool(
+                    self.runtime.impala_dsns
+                    or self.runtime.settings.impala.dsn.strip()
+                )
                 and not self._busy
                 and not self._queue_workers
                 and not active_jobs
@@ -4249,11 +4272,19 @@ class MainWindow(QMainWindow):
                 ),
             )
         else:
-            self._append_terminal(
-                "ERROR",
-                "ODBC",
-                "No se detectó un DSN de Impala; configure uno para continuar",
-            )
+            if len(self.runtime.impala_dsns) > 1:
+                self._append_terminal(
+                    "WARNING",
+                    "ODBC",
+                    "Hay varios DSN de Impala disponibles; seleccione uno en la "
+                    "barra lateral para continuar",
+                )
+            else:
+                self._append_terminal(
+                    "ERROR",
+                    "ODBC",
+                    "No se detectó un DSN de Impala; configure uno para continuar",
+                )
         pending = len(self.runtime.pending_recoveries())
         if pending:
             self._append_terminal(
@@ -4810,9 +4841,17 @@ class MainWindow(QMainWindow):
         dsn = self.runtime.settings.impala.dsn.strip()
         state, _ = self._catalog_source_state()
         if state == "no_dsn" or not self.runtime.settings.impala_ready:
-            self.mode_label.setText("● IMPALA SIN CONEXIÓN")
-            self.mode_label.setStyleSheet("color:#FF796F; font-weight:800;")
-            self.mode_label.setToolTip("No se detectó un DSN ODBC de Impala")
+            if not dsn and len(self.runtime.impala_dsns) > 1:
+                self.mode_label.setText("● SELECCIONE UN DSN")
+                self.mode_label.setStyleSheet("color:#FFBE55; font-weight:800;")
+                self.mode_label.setToolTip(
+                    "Se encontraron varios DSN de Impala; Keeper requiere una "
+                    "selección explícita"
+                )
+            else:
+                self.mode_label.setText("● IMPALA SIN CONEXIÓN")
+                self.mode_label.setStyleSheet("color:#FF796F; font-weight:800;")
+                self.mode_label.setToolTip("No se detectó un DSN ODBC de Impala")
             return
         if state == "failed":
             self.mode_label.setText("● IMPALA NO DISPONIBLE")
@@ -4838,10 +4877,18 @@ class MainWindow(QMainWindow):
         dsn = self.runtime.settings.impala.dsn.strip() or "sin configurar"
         state, refresh = self._catalog_source_state()
         if state == "no_dsn":
-            self.last_refresh_label.setText("Sin DSN de Impala")
-            self.last_refresh_label.setToolTip(
-                "Configure o seleccione un DSN ODBC de Impala"
-            )
+            if len(self.runtime.impala_dsns) > 1:
+                self.last_refresh_label.setText(
+                    "Varios DSN disponibles\nSeleccione el entorno"
+                )
+                self.last_refresh_label.setToolTip(
+                    "Keeper no elegirá automáticamente entre varios entornos"
+                )
+            else:
+                self.last_refresh_label.setText("Sin DSN de Impala")
+                self.last_refresh_label.setToolTip(
+                    "Configure o seleccione un DSN ODBC de Impala"
+                )
             return
         if state == "failed":
             self.last_refresh_label.setText(

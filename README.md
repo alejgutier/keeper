@@ -46,8 +46,10 @@ python run_keeper.py
 ```
 
 Keeper inicia buscando los DSN ODBC de Impala instalados en Windows. Excluye perfiles cuyo nombre
-o controlador contenga `sample`, prioriza `impala-virtual-prd` y, si no existe, selecciona otro DSN
-de Impala disponible. La barra lateral permite cambiar el usuario y el DSN detectado sin abrir
+o controlador contenga `sample`, prioriza `impala-virtual-prd` y, si no existe, solo selecciona
+automáticamente una alternativa cuando es la única disponible. Si encuentra varios DSN alternativos,
+Keeper exige que el usuario elija uno explícitamente y no inicia una sincronización hasta entonces.
+La barra lateral permite cambiar el usuario y el DSN detectado sin abrir
 la configuracion. La primera sincronizacion se ejecuta en segundo plano para el usuario de la
 sesion del PC. Si Impala no responde, Keeper conserva el ultimo snapshot local valido, pero no
 ejecuta mantenimiento hasta recuperar la conexion.
