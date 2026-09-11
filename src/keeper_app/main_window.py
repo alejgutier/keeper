@@ -730,9 +730,13 @@ class MainWindow(QMainWindow):
 
         self.sidebar_status = QFrame()
         self.sidebar_status.setObjectName("SideStatus")
-        self.sidebar_status.setMinimumHeight(88)
+        # The timestamp and catalog state can legitimately occupy four lines.
+        # Keep enough vertical room so neither the date nor the final line is
+        # clipped by the card's internal margins.
+        self.sidebar_status.setMinimumHeight(124)
         status_layout = QVBoxLayout(self.sidebar_status)
-        status_layout.setContentsMargins(11, 9, 11, 9)
+        status_layout.setContentsMargins(12, 10, 12, 11)
+        status_layout.setSpacing(3)
         sync_label = QLabel("CONEXIÓN IMPALA")
         sync_label.setObjectName("SideSection")
         status_layout.addWidget(sync_label)
@@ -743,6 +747,10 @@ class MainWindow(QMainWindow):
         self.last_refresh_label = QLabel("Sin actualización")
         self.last_refresh_label.setStyleSheet("color:#8F9DB2; font-size:11px;")
         self.last_refresh_label.setWordWrap(True)
+        self.last_refresh_label.setMinimumHeight(48)
+        self.last_refresh_label.setAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
+        )
         status_layout.addWidget(self.last_refresh_label)
         layout.addWidget(self.sidebar_status)
         self._sidebar_expanded_widgets.append(self.sidebar_status)
@@ -1178,12 +1186,20 @@ class MainWindow(QMainWindow):
         radar_label.setObjectName("DeckEyebrow")
         radar.addWidget(radar_label)
         radar_row = QHBoxLayout()
+        radar_row.setSpacing(10)
         recreate_value = QLabel("0")
         recreate_value.setObjectName("RadarValue")
+        recreate_value.setMinimumWidth(36)
+        recreate_value.setAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
         radar_copy = QLabel("tablas necesitan\nrevisión")
         radar_copy.setObjectName("RadarCopy")
-        radar_row.addWidget(recreate_value)
-        radar_row.addWidget(radar_copy)
+        radar_copy.setAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
+        radar_row.addWidget(recreate_value, 0, Qt.AlignmentFlag.AlignVCenter)
+        radar_row.addWidget(radar_copy, 0, Qt.AlignmentFlag.AlignVCenter)
         radar_row.addStretch(1)
         radar.addLayout(radar_row)
         layout.addLayout(radar, 2)
@@ -3392,8 +3408,8 @@ class MainWindow(QMainWindow):
         running = [item for item in items if item.status in {"running", "canceling"}]
         if running:
             lead = running[0]
-            self.table_progress.setRange(0, max(1, lead.stage_total))
-            self.table_progress.setValue(lead.stage_current)
+            self.table_progress.setRange(0, 100)
+            self.table_progress.setValue(lead.progress_percent)
             self.table_progress_label.setText(
                 "{} · {}/{} {}{}".format(
                     lead.entry.table_name,
@@ -4044,11 +4060,17 @@ class MainWindow(QMainWindow):
 
         self.execution_timeline.set_progress(
             current,
-            "complete" if current >= len(stages) else "running",
+            "running",
             operation=operation,
         )
-        self.table_progress.setRange(0, len(stages))
-        self.table_progress.setValue(current)
+        # A timeline signal announces that an stage has started. Even the last
+        # stage must remain below 100% until _batch_progressed confirms success.
+        in_progress_percent = min(
+            99,
+            int(max(0, current) * 100 / max(1, len(stages))),
+        )
+        self.table_progress.setRange(0, 100)
+        self.table_progress.setValue(in_progress_percent)
         self.table_progress.setFormat("TABLA   %p%")
         self.batch_progress.setFormat("LOTE   %v/%m   %p%")
         self.table_progress_label.setText(

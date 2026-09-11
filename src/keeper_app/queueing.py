@@ -42,7 +42,10 @@ class QueueItem:
             return 100
         if self.stage_total <= 0:
             return 0
-        return max(0, min(100, int(self.stage_current * 100 / self.stage_total)))
+        # Reaching the last stage means that stage is in progress; it does not
+        # mean the operation has been confirmed as successful.  Reserve 100%
+        # for ``mark_succeeded`` so every operation reports completion honestly.
+        return max(0, min(99, int(self.stage_current * 100 / self.stage_total)))
 
 
 @dataclass(frozen=True)
