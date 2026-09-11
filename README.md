@@ -52,6 +52,34 @@ la configuracion. La primera sincronizacion se ejecuta en segundo plano para el 
 sesion del PC. Si Impala no responde, Keeper conserva el ultimo snapshot local valido, pero no
 ejecuta mantenimiento hasta recuperar la conexion.
 
+## Zona temporal de recreacion
+
+Keeper mantiene el nombre productivo en su base original y separa los objetos internos de cada
+recreacion en una base temporal. La barra lateral muestra **Zona temporal** justo debajo de
+**DSN ODBC**, para cambiarla sin abrir otra ventana; el mismo valor tambien se encuentra en
+**Configuracion > Impala**. Su valor predeterminado es `proceso`. Si el usuario borra el contenido
+o lo deja en blanco, Keeper restablece y utiliza `proceso` automaticamente.
+
+Ejemplo para `proceso_riesgos.mi_tabla`:
+
+```text
+Productiva:          proceso_riesgos.mi_tabla
+Candidata:           proceso.__keeper_new_mi_tabla_<trabajo>
+Backup transitorio:  proceso.__keeper_bak_mi_tabla_<trabajo>
+Cuarentena:          proceso.__keeper_bad_mi_tabla_<trabajo>
+Resultado final:     proceso_riesgos.mi_tabla
+```
+
+La base temporal debe existir previamente y el usuario del DSN debe tener en ella los permisos
+de catalogo y almacenamiento requeridos. Keeper no crea bases de datos. Antes de registrar o
+ejecutar la recreacion comprueba que la zona temporal sea visible; si no lo es, detiene el trabajo
+sin modificar la tabla productiva. Durante el intercambio usa nombres totalmente calificados y el
+diario conserva las dos bases, de modo que una recuperacion puede observar y reanudar el estado
+correcto despues de una desconexion. Los trabajos antiguos ya pausados conservan las rutas que
+tenian registradas; un cambio de zona se aplica solamente a las recreaciones nuevas. Para evitar
+que un lote cambie de ubicacion a mitad del proceso, el campo queda bloqueado mientras existen
+trabajos activos o pendientes.
+
 ## Compilación asistida con PyInstaller
 
 El asistente es un archivo Python transparente. No ejecuta BAT ni PowerShell, no descarga
@@ -105,8 +133,9 @@ muestra desde la aplicacion y conserva la versión y fecha indicadas al compilar
   de la productiva despues del renombre, evitando recorridos completos duplicados;
 - cambio de propietario condicional: Keeper omite `ALTER OWNER` cuando la tabla final ya conserva
   el propietario y tipo correctos;
-- backup transitorio solo durante el corte, rollback y recuperacion de recreaciones
-  interrumpidas; por defecto la copia anterior se elimina apenas la productiva queda validada;
+- candidata, backup transitorio y cuarentena alojados en la zona temporal configurada; el backup
+  solo existe durante el corte, rollback o recuperacion y se elimina apenas la productiva queda
+  validada, mientras el nombre final permanece siempre en la base productiva original;
 - una única sesión ODBC reutilizable por trabajo evita reconectar para cada `SHOW`, validación o
   sentencia; las verificaciones de candados usan una conexión independiente por seguridad;
 - bloqueo distribuido por tabla mediante un artefacto mínimo en Impala: dos equipos no pueden

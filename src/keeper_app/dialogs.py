@@ -33,7 +33,12 @@ from PySide6.QtWidgets import (
 
 from keeper_engine import CatalogEntry
 
-from .config import AppSettings, ImpalaSettings, ReminderRule
+from .config import (
+    DEFAULT_TEMPORARY_DATABASE,
+    AppSettings,
+    ImpalaSettings,
+    ReminderRule,
+)
 from .error_messages import technical_summary
 from .theme import KeeperComboBox
 from .workers import FunctionWorker
@@ -448,6 +453,16 @@ class SettingsDialog(QDialog):
         )
         self.source_table = QLineEdit(settings.impala.source_table)
         self.source_table.setPlaceholderText("base_de_datos.nombre_tabla")
+        self.temporary_database = QLineEdit(
+            settings.impala.temporary_database.strip()
+            or DEFAULT_TEMPORARY_DATABASE
+        )
+        self.temporary_database.setPlaceholderText(DEFAULT_TEMPORARY_DATABASE)
+        self.temporary_database.setToolTip(
+            "Base de datos de Impala donde Keeper crea la tabla candidata, el backup "
+            "transitorio y una eventual cuarentena. La tabla final siempre conserva "
+            "su base productiva original. Si la deja vacía, Keeper usará proceso."
+        )
         self.test_source_button = QPushButton("✓  Probar tabla")
         self.test_source_button.setToolTip(
             "Comprueba el DSN, el contrato de columnas y el filtro por usuario "
@@ -479,6 +494,7 @@ class SettingsDialog(QDialog):
         impala_form.addRow("DSN detectado", self.dsn)
         impala_form.addRow("Tabla central", source_row)
         impala_form.addRow("", self.catalog_test_status)
+        impala_form.addRow("Zona temporal", self.temporary_database)
         impala_form.addRow("Timeout (segundos)", self.timeout)
         impala_form.addRow(warning)
         self.dsn.currentTextChanged.connect(self._invalidate_catalog_test)
@@ -692,6 +708,10 @@ class SettingsDialog(QDialog):
             enabled=True,
             dsn=dsn,
             source_table=source_table,
+            temporary_database=(
+                self.temporary_database.text().strip()
+                or DEFAULT_TEMPORARY_DATABASE
+            ),
             connection_timeout_seconds=self.timeout.value(),
         )
         signature = self._catalog_signature()
@@ -813,6 +833,7 @@ class SettingsDialog(QDialog):
         value.impala.enabled = True
         value.impala.dsn = self.dsn.currentText().strip()
         value.impala.source_table = self.source_table.text().strip()
+        value.impala.temporary_database = self.temporary_database.text()
         value.impala.connection_timeout_seconds = self.timeout.value()
         value.reminders.enabled = self.reminders_enabled.isChecked()
         value.reminders.rules = deepcopy(self._reminder_rules)
@@ -831,6 +852,7 @@ class SettingsDialog(QDialog):
         except ValueError as error:
             QMessageBox.warning(self, "Configuración", str(error))
             return
+        self.temporary_database.setText(value.impala.temporary_database)
         self._settings = value
         self.accept()
 

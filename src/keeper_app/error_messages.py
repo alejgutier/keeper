@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 
+from .scheduling import format_bogota_timestamp
+
 
 class FailureKind(str, Enum):
     LOCKED = "locked"
@@ -157,9 +159,14 @@ def catalog_failure_message(
         FailureKind.UNKNOWN: "Catálogo no actualizado",
     }
     if local_count:
-        snapshot = measured_at.replace("T", " ")[:19] if measured_at else "último disponible"
+        snapshot = (
+            format_bogota_timestamp(measured_at, assume_utc_for_naive=True)
+            if measured_at
+            else "último disponible"
+        )
         continuity = (
-            "Keeper conservó internamente la copia local de {} tabla(s), correspondiente a {}, "
+            "Keeper conservó internamente la copia local de {} tabla(s), correspondiente a {} "
+            "(hora de Bogotá), "
             "pero la mantendrá oculta hasta validar el DSN activo. Así no se mostrará información "
             "de otra conexión como si perteneciera al DSN seleccionado. Se reintentará "
             "automáticamente en aproximadamente 10 minutos."

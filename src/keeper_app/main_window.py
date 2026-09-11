@@ -66,6 +66,7 @@ from keeper_engine import (
 from keeper_engine.errors import InvalidIdentifierError
 
 from .build_info import APP_VERSION, PRODUCTION_DATE_DISPLAY
+from .config import DEFAULT_TEMPORARY_DATABASE
 from .dialogs import (
     OwnerDialog,
     PurgeDialog,
@@ -84,7 +85,11 @@ from .error_messages import (
 from .reminders import ReminderEvaluator, classify_entry
 from .queueing import OperationQueue, QueueItem
 from .runtime import BatchProgress, BatchResult, KeeperRuntime
-from .scheduling import catalog_refresh_due, local_datetime
+from .scheduling import (
+    catalog_refresh_due,
+    format_bogota_timestamp,
+    local_datetime,
+)
 from .theme import APP_STYLE, KeeperComboBox
 from .workers import FunctionWorker
 
@@ -675,6 +680,29 @@ class MainWindow(QMainWindow):
         self.dsn_combo.activated.connect(self._dsn_selected)
         layout.addWidget(self.dsn_combo)
         self._sidebar_expanded_widgets.append(self.dsn_combo)
+
+        temporary_database_label = QLabel("ZONA TEMPORAL")
+        temporary_database_label.setObjectName("SideControlLabel")
+        layout.addWidget(temporary_database_label)
+        self._sidebar_expanded_widgets.append(temporary_database_label)
+        self.temporary_database_input = QLineEdit(
+            self.runtime.settings.impala.temporary_database.strip()
+            or DEFAULT_TEMPORARY_DATABASE
+        )
+        self.temporary_database_input.setObjectName("SideContextCombo")
+        self.temporary_database_input.setPlaceholderText(
+            DEFAULT_TEMPORARY_DATABASE
+        )
+        self.temporary_database_input.setClearButtonEnabled(True)
+        self.temporary_database_input.setToolTip(
+            "Zona de Impala para las tablas temporales de recreación. La tabla "
+            "final conserva su zona original. Si deja el campo vacío se usará proceso."
+        )
+        self.temporary_database_input.editingFinished.connect(
+            self._temporary_database_edited
+        )
+        layout.addWidget(self.temporary_database_input)
+        self._sidebar_expanded_widgets.append(self.temporary_database_input)
 
         self.refresh_button = QPushButton("Sincronizar")
         self.refresh_button.setProperty("sidePrimary", True)
@@ -2029,6 +2057,66 @@ class MainWindow(QMainWindow):
             "Validando {} con el usuario {}…".format(selected, self._active_owner)
         )
         self.refresh_catalog(self._active_owner, manual=True)
+
+    def _refresh_temporary_database_input(self) -> None:
+        if not hasattr(self, "temporary_database_input"):
+            return
+        value = (
+            self.runtime.settings.impala.temporary_database.strip()
+            or DEFAULT_TEMPORARY_DATABASE
+        )
+        self.temporary_database_input.blockSignals(True)
+        self.temporary_database_input.setText(value)
+        counts = self.operation_queue.counts()
+        active_jobs = (
+            counts.get("pending", 0)
+            + counts.get("running", 0)
+            + counts.get("canceling", 0)
+        )
+        self.temporary_database_input.setEnabled(
+            not self._busy and not self._queue_workers and not active_jobs
+        )
+        self.temporary_database_input.blockSignals(False)
+
+    def _temporary_database_edited(self) -> None:
+        counts = self.operation_queue.counts()
+        active_jobs = (
+            counts.get("pending", 0)
+            + counts.get("running", 0)
+            + counts.get("canceling", 0)
+        )
+        if self._busy or self._queue_workers or active_jobs:
+            self._refresh_temporary_database_input()
+            self.statusBar().showMessage(
+                "La zona temporal no puede cambiar mientras haya trabajos activos o pendientes",
+                7000,
+            )
+            return
+        previous = (
+            self.runtime.settings.impala.temporary_database.strip()
+            or DEFAULT_TEMPORARY_DATABASE
+        )
+        try:
+            selected = self.runtime.select_temporary_database(
+                self.temporary_database_input.text()
+            )
+        except (OSError, TypeError, ValueError) as error:
+            self._append_terminal("ERROR", "Configuración", str(error))
+            QMessageBox.warning(self, "Zona temporal no válida", str(error))
+            self._refresh_temporary_database_input()
+            return
+        self._refresh_temporary_database_input()
+        if selected == previous:
+            return
+        self._append_terminal(
+            "SUCCESS",
+            "Configuración",
+            "Zona temporal configurada: {}".format(selected),
+        )
+        self.statusBar().showMessage(
+            "Las nuevas recreaciones usarán la zona temporal {}".format(selected),
+            7000,
+        )
 
     def _populate_owners(self, preferred: str = "") -> None:
         current = (preferred or self._active_owner).strip()
@@ -3387,6 +3475,12 @@ class MainWindow(QMainWindow):
                 and not self._queue_workers
                 and not active_jobs
             )
+            if hasattr(self, "temporary_database_input"):
+                self.temporary_database_input.setEnabled(
+                    not self._busy
+                    and not self._queue_workers
+                    and not active_jobs
+                )
         if hasattr(self, "recovery_button"):
             self.recovery_button.setEnabled(
                 not self._busy
@@ -3752,6 +3846,7 @@ class MainWindow(QMainWindow):
         self.refresh_button.setEnabled(not busy)
         self.owner_combo.setEnabled(not busy)
         self.dsn_combo.setEnabled(not busy)
+        self.temporary_database_input.setEnabled(not busy)
         if hasattr(self, "catalog_empty_retry"):
             self.catalog_empty_retry.setEnabled(not busy)
         if hasattr(self, "recovery_button"):
@@ -4694,9 +4789,13 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _short_datetime(value: str) -> str:
-        if not value:
-            return ""
-        return value.replace("T", " ")[:19]
+        return format_bogota_timestamp(value)
+
+    @staticmethod
+    def _snapshot_datetime(value: str) -> str:
+        # Impala ODBC entrega fecha_medicion como UTC sin offset. Los valores que
+        # ya incluyen zona se convierten una sola vez dentro del formateador.
+        return format_bogota_timestamp(value, assume_utc_for_naive=True)
 
     @staticmethod
     def _format_duration(seconds: float) -> str:
@@ -4770,13 +4869,16 @@ class MainWindow(QMainWindow):
                 "Todavía no hay información validada para este usuario y DSN"
             )
             return
-        measured_at = self._short_datetime(str(refresh.get("measured_at") or ""))
+        measured_at = self._snapshot_datetime(
+            str(refresh.get("measured_at") or "")
+        )
         checked_at = self._short_datetime(str(refresh.get("checked_at") or ""))
         loaded_at = self._short_datetime(str(refresh.get("loaded_at") or ""))
         verified_at = checked_at or loaded_at
         display_at = verified_at or measured_at or "validado"
         self.last_refresh_label.setToolTip(
-            "Información central: {}\nVerificada por Keeper: {}\nDSN: {}".format(
+            "Información central (hora de Bogotá): {}\n"
+            "Verificada por Keeper (hora de Bogotá): {}\nDSN: {}".format(
                 measured_at or "sin fecha informada",
                 verified_at or "sin hora local registrada",
                 dsn,
@@ -4814,6 +4916,10 @@ class MainWindow(QMainWindow):
         self._open_settings_dialog(reminders_only=True)
 
     def _open_settings_dialog(self, reminders_only: bool) -> None:
+        previous_temporary_database = (
+            self.runtime.settings.impala.temporary_database.strip()
+            or DEFAULT_TEMPORARY_DATABASE
+        )
         dialog = SettingsDialog(
             self.runtime.settings,
             available_dsns=self.runtime.impala_dsns,
@@ -4824,6 +4930,27 @@ class MainWindow(QMainWindow):
         )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
+        requested_temporary_database = (
+            dialog.settings.impala.temporary_database.strip()
+            or DEFAULT_TEMPORARY_DATABASE
+        )
+        counts = self.operation_queue.counts()
+        active_jobs = (
+            counts.get("pending", 0)
+            + counts.get("running", 0)
+            + counts.get("canceling", 0)
+        )
+        if (
+            requested_temporary_database != previous_temporary_database
+            and (self._busy or self._queue_workers or active_jobs)
+        ):
+            dialog.settings.impala.temporary_database = previous_temporary_database
+            QMessageBox.information(
+                self,
+                "Zona temporal sin cambios",
+                "La zona temporal no puede cambiar mientras haya trabajos activos "
+                "o pendientes. Los demás ajustes sí se guardarán.",
+            )
         try:
             self.runtime.update_settings(dialog.settings)
         except Exception as error:
@@ -4831,6 +4958,7 @@ class MainWindow(QMainWindow):
             return
         self._populate_owners(self._active_owner)
         self._populate_dsns()
+        self._refresh_temporary_database_input()
         self.refresh_views()
         self._append_terminal("SUCCESS", "Configuración", "Cambios guardados")
         self._dispatch_queue()

@@ -4,6 +4,7 @@ import json
 import os
 import getpass
 import platform
+import re
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import date
@@ -14,6 +15,17 @@ from typing import Any, Dict, List, Optional
 WEEK_OPTIONS = {"first", "penultimate", "last"}
 WEEKDAY_OPTIONS = set(range(7))
 REMINDER_TRIGGER_OPTIONS = {"threshold", "weekly", "date", "monthly_week"}
+DEFAULT_TEMPORARY_DATABASE = "proceso"
+
+
+def normalize_temporary_database(value: object) -> str:
+    """Return Keeper's effective, safe Impala database for transient objects."""
+    candidate = str(value or "").strip() or DEFAULT_TEMPORARY_DATABASE
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", candidate):
+        raise ValueError(
+            "La zona temporal debe ser un nombre de base de datos válido de Impala"
+        )
+    return candidate
 
 
 def system_username() -> str:
@@ -57,6 +69,8 @@ class ImpalaSettings:
     enabled: bool = True
     dsn: str = ""
     source_table: str = "resultados_riesgos.control_tablas_zonas"
+    # Keeper never leaves transient recreation objects in the productive zone.
+    temporary_database: str = DEFAULT_TEMPORARY_DATABASE
     connection_timeout_seconds: int = 30
 
 
@@ -167,6 +181,9 @@ class AppSettings:
                 raise ValueError("refresh_times contains an invalid time")
         if not self.impala.source_table.strip():
             raise ValueError("Debe indicar la tabla central de Impala")
+        self.impala.temporary_database = normalize_temporary_database(
+            self.impala.temporary_database
+        )
         self.reminders.validate()
 
 
@@ -301,6 +318,12 @@ class SettingsStore:
                 source_table=str(
                     impala_raw.get("source_table")
                     or "resultados_riesgos.control_tablas_zonas"
+                ),
+                temporary_database=normalize_temporary_database(
+                    impala_raw.get(
+                        "temporary_database",
+                        DEFAULT_TEMPORARY_DATABASE,
+                    )
                 ),
                 connection_timeout_seconds=int(
                     impala_raw.get("connection_timeout_seconds", 30)

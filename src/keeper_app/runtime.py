@@ -27,6 +27,7 @@ from .config import (
     ImpalaSettings,
     SettingsStore,
     app_data_dir,
+    normalize_temporary_database,
     system_computer_name,
     system_username,
 )
@@ -66,6 +67,12 @@ class KeeperRuntime:
         self.computer_name = system_computer_name()
         settings_changed = self.settings.default_owner != self.pc_username
         self.settings.default_owner = self.pc_username
+        effective_temporary_database = normalize_temporary_database(
+            self.settings.impala.temporary_database
+        )
+        if self.settings.impala.temporary_database != effective_temporary_database:
+            self.settings.impala.temporary_database = effective_temporary_database
+            settings_changed = True
         self.impala_dsns = discover_impala_dsns()
         configured_dsn = self.settings.impala.dsn.strip()
         discovered_by_name = {
@@ -112,6 +119,20 @@ class KeeperRuntime:
             self.settings.impala.dsn = previous
             raise
         return True
+
+    def select_temporary_database(self, database: str) -> str:
+        """Persist the transient Impala database used by new recreations."""
+        selected = normalize_temporary_database(database)
+        previous = self.settings.impala.temporary_database
+        if selected == previous:
+            return selected
+        self.settings.impala.temporary_database = selected
+        try:
+            self.settings_store.save(self.settings)
+        except Exception:
+            self.settings.impala.temporary_database = previous
+            raise
+        return selected
 
     def refresh_catalog(
         self,
@@ -355,6 +376,9 @@ class KeeperRuntime:
                 return engine.recreate(
                     RecreateRequest(
                         table=table,
+                        temporary_database=normalize_temporary_database(
+                            self.settings.impala.temporary_database
+                        ),
                         target_file_format=options.get("target_file_format"),
                         desired_owner=options.get("desired_owner"),
                         desired_owner_kind=OwnerKind(options.get("owner_kind", "USER")),

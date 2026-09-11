@@ -1,14 +1,55 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Iterable, Optional
 
 
+# Bogotá no aplica horario de verano. Usar un offset explícito evita depender de la
+# zona configurada en Windows y conserva compatibilidad con Python 3.9 sin requerir
+# la base externa ``tzdata``.
+BOGOTA_TIMEZONE = timezone(timedelta(hours=-5), name="America/Bogota")
+
+
+def bogota_datetime(value: str, *, assume_utc_for_naive: bool = False) -> datetime:
+    """Return an ISO timestamp as a naive wall-clock time in Bogotá.
+
+    Persisted Keeper timestamps include their UTC offset. Some Impala drivers,
+    however, return UTC timestamps without one; callers handling those values can
+    opt into ``assume_utc_for_naive``. An already offset-aware value is converted
+    exactly once, so a ``-05:00`` timestamp is never shifted twice.
+    """
+
+    parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        if not assume_utc_for_naive:
+            return parsed
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(BOGOTA_TIMEZONE).replace(tzinfo=None)
+
+
+def format_bogota_timestamp(
+    value: str,
+    *,
+    assume_utc_for_naive: bool = False,
+) -> str:
+    """Format an ISO timestamp using Keeper's Bogotá display timezone."""
+
+    if not value:
+        return ""
+    try:
+        parsed = bogota_datetime(
+            value,
+            assume_utc_for_naive=assume_utc_for_naive,
+        )
+    except (TypeError, ValueError):
+        return value.replace("T", " ")[:19]
+    return parsed.strftime("%Y-%m-%d %H:%M:%S")
+
+
 def local_datetime(value: str) -> datetime:
-    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    if parsed.tzinfo is not None:
-        return parsed.astimezone().replace(tzinfo=None)
-    return parsed
+    """Backward-compatible scheduler helper, explicitly based on Bogotá time."""
+
+    return bogota_datetime(value)
 
 
 def latest_due_slot(now: datetime, values: Iterable[str]) -> Optional[datetime]:

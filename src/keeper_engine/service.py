@@ -97,6 +97,7 @@ _TIMELINE_PROGRESS = {
 @dataclass(frozen=True)
 class RecreateRequest:
     table: QualifiedTable
+    temporary_database: Optional[str] = None
     target_file_format: Optional[str] = None
     desired_owner: Optional[str] = None
     desired_owner_kind: OwnerKind = OwnerKind.USER
@@ -199,7 +200,16 @@ class MaintenanceEngine:
             asdict(request),
             timeline_key="recreate",
         )
-        assets = self._recreate_assets(request.table, job_id)
+        assets = self._recreate_assets(
+            request.table,
+            job_id,
+            temporary_database=request.temporary_database,
+        )
+        try:
+            self._validate_temporary_database(job_id, request.table, assets)
+        except Exception as error:
+            self._finish_job(job_id, error=str(error))
+            raise
         if self.journal:
             self.journal.register_recreation(
                 job_id,
@@ -1205,9 +1215,8 @@ class MaintenanceEngine:
             self.journal.start_step(job_id, step, sql)
         self._emit(job_id, table, step, "INFO", message, {"sql": sql})
         try:
-            names = self._table_names(source.database)
-            source_exists = source.table.casefold() in names
-            target_exists = target.table.casefold() in names
+            source_exists = self._table_exists(source)
+            target_exists = self._table_exists(target)
             if not source_exists and target_exists:
                 if self.journal:
                     self.journal.finish_step(job_id, step)
@@ -1229,8 +1238,9 @@ class MaintenanceEngine:
                 self.executor.execute(sql)
             except Exception as error:
                 execution_error = error
-            names = self._table_names(source.database)
-            if source.table.casefold() in names or target.table.casefold() not in names:
+            source_exists = self._table_exists(source)
+            target_exists = self._table_exists(target)
+            if source_exists or not target_exists:
                 if execution_error:
                     raise execution_error
                 raise RecoveryRequiredError(
@@ -1253,18 +1263,34 @@ class MaintenanceEngine:
         *,
         fresh: bool = False,
     ) -> set[str]:
-        names = self._table_names(assets.original.database, fresh=fresh)
         mapping = {
             "original": assets.original,
             "working": assets.working,
             "backup": assets.backup,
             "quarantine": assets.quarantine,
         }
+        databases = {
+            table.database
+            for table in mapping.values()
+        }
+        names_by_database = {
+            database.casefold(): self._table_names(
+                database,
+                fresh=fresh,
+            )
+            for database in databases
+        }
         return {
             label
             for label, table in mapping.items()
-            if table.table.casefold() in names
+            if table.table.casefold() in names_by_database[table.database.casefold()]
         }
+
+    def _table_exists(self, table: QualifiedTable, *, fresh: bool = False) -> bool:
+        return table.table.casefold() in self._table_names(
+            table.database,
+            fresh=fresh,
+        )
 
     def _table_names(self, database: str, *, fresh: bool = False) -> set[str]:
         query = (
@@ -1429,6 +1455,7 @@ class MaintenanceEngine:
             table = QualifiedTable.parse(str(table_value))
         return RecreateRequest(
             table=table,
+            temporary_database=value.get("temporary_database"),
             target_file_format=value.get("target_file_format"),
             desired_owner=value.get("desired_owner"),
             desired_owner_kind=OwnerKind(value.get("desired_owner_kind", OwnerKind.USER.value)),
@@ -1768,14 +1795,73 @@ class MaintenanceEngine:
             )
 
     @staticmethod
-    def _recreate_assets(table: QualifiedTable, job_id: str) -> RecreateAssets:
+    def _recreate_assets(
+        table: QualifiedTable,
+        job_id: str,
+        *,
+        temporary_database: Optional[str] = None,
+    ) -> RecreateAssets:
         token = job_id.replace("-", "")[:10].lower()
         base = table.table[:40]
+        work_database = validate_identifier(
+            (temporary_database or "proceso").strip() or "proceso",
+            label="temporary database",
+        )
         return RecreateAssets(
             original=table,
-            working=QualifiedTable(table.database, f"__keeper_new_{base}_{token}"),
-            backup=QualifiedTable(table.database, f"__keeper_bak_{base}_{token}"),
-            quarantine=QualifiedTable(table.database, f"__keeper_bad_{base}_{token}"),
+            working=QualifiedTable(work_database, f"__keeper_new_{base}_{token}"),
+            backup=QualifiedTable(work_database, f"__keeper_bak_{base}_{token}"),
+            quarantine=QualifiedTable(work_database, f"__keeper_bad_{base}_{token}"),
+        )
+
+    def _validate_temporary_database(
+        self,
+        job_id: str,
+        table: QualifiedTable,
+        assets: RecreateAssets,
+    ) -> None:
+        temporary_database = assets.working.database
+        if temporary_database.casefold() == table.database.casefold():
+            message = (
+                "La zona temporal debe ser diferente de la zona productiva {}"
+                .format(table.database)
+            )
+            self._emit(
+                job_id,
+                table,
+                "validate_workspace",
+                "ERROR",
+                message,
+                {"temporary_database": temporary_database},
+            )
+            raise UnsupportedTableError(message)
+        try:
+            self._table_names(temporary_database, fresh=True)
+        except Exception as error:
+            message = (
+                "Keeper no puede usar la zona temporal {}. Verifique que exista y "
+                "que el usuario del DSN tenga permisos para consultar y crear tablas allí."
+                .format(temporary_database)
+            )
+            self._emit(
+                job_id,
+                table,
+                "validate_workspace",
+                "ERROR",
+                message,
+                {
+                    "temporary_database": temporary_database,
+                    "technical_error": str(error),
+                },
+            )
+            raise UnsupportedTableError(message) from error
+        self._emit(
+            job_id,
+            table,
+            "validate_workspace",
+            "SUCCESS",
+            "Zona temporal disponible: {}".format(temporary_database),
+            {"temporary_database": temporary_database},
         )
 
     @staticmethod
@@ -1911,7 +1997,20 @@ class MaintenanceEngine:
                 "El candado vencido no coincide con la tabla solicitada; requiere revisión"
             )
 
-        abandoned_assets = self._recreate_assets(table, holder_job_id)
+        recovery = (
+            self.journal.recreation_for_job(holder_job_id)
+            if self.journal
+            else None
+        )
+        if recovery:
+            abandoned_assets = RecreateAssets(
+                QualifiedTable.parse(recovery["original_table"]),
+                QualifiedTable.parse(recovery["working_table"]),
+                QualifiedTable.parse(recovery["backup_table"]),
+                QualifiedTable.parse(recovery["quarantine_table"]),
+            )
+        else:
+            abandoned_assets = self._recreate_assets(table, holder_job_id)
         present = self._observe_assets(abandoned_assets, fresh=True)
         if present != {"original"}:
             age = self._distributed_lock_age_minutes(observed)
