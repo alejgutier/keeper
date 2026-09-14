@@ -4,7 +4,7 @@ from copy import deepcopy
 from datetime import date
 from typing import Callable, Dict, Iterable, List, Optional
 
-from PySide6.QtCore import QDate, QPointF, Qt, QThreadPool, QTime
+from PySide6.QtCore import QDate, QPointF, QRectF, Qt, QThreadPool, QTime
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSpinBox,
     QStyle,
+    QStyleOptionButton,
     QStyleOptionSpinBox,
     QTabWidget,
     QTableWidget,
@@ -101,6 +102,75 @@ class _VisibleArrowSpinBox(QSpinBox):
             painter.drawLine(
                 QPointF(center.x(), center.y() - vertical),
                 QPointF(center.x() + offset, center.y() + vertical),
+            )
+
+
+class _VisibleCheckBox(QCheckBox):
+    """Checkbox with explicit contrast independent of the Windows theme."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.setProperty("visibleIndicator", True)
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        rect = self.style().subElementRect(
+            QStyle.SubElement.SE_CheckBoxIndicator,
+            option,
+            self,
+        )
+        if not rect.isValid():
+            return
+        checked = self.checkState() != Qt.CheckState.Unchecked
+        enabled = self.isEnabled()
+        fill = (
+            QColor("#0D8FA8" if enabled else "#91ADB4")
+            if checked
+            else QColor("#FFFFFF" if enabled else "#E7ECEE")
+        )
+        border = QColor(
+            "#086F83"
+            if checked and enabled
+            else ("#71838D" if enabled else "#B9C4C9")
+        )
+        if enabled and (self.underMouse() or self.hasFocus()):
+            border = QColor("#0D8FA8")
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        box = QRectF(rect).adjusted(0.75, 0.75, -0.75, -0.75)
+        painter.setPen(QPen(border, 1.5))
+        painter.setBrush(fill)
+        painter.drawRoundedRect(box, 3.0, 3.0)
+        if self.checkState() == Qt.CheckState.Checked:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            pen = QPen(QColor("#FFFFFF"), 2.0)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            painter.drawLine(
+                QPointF(box.left() + box.width() * 0.23, box.center().y()),
+                QPointF(
+                    box.left() + box.width() * 0.43,
+                    box.bottom() - box.height() * 0.25,
+                ),
+            )
+            painter.drawLine(
+                QPointF(
+                    box.left() + box.width() * 0.43,
+                    box.bottom() - box.height() * 0.25,
+                ),
+                QPointF(
+                    box.right() - box.width() * 0.18,
+                    box.top() + box.height() * 0.25,
+                ),
+            )
+        elif self.checkState() == Qt.CheckState.PartiallyChecked:
+            painter.setPen(QPen(QColor("#FFFFFF"), 2.0))
+            painter.drawLine(
+                QPointF(box.left() + 4.0, box.center().y()),
+                QPointF(box.right() - 4.0, box.center().y()),
             )
 
 
@@ -254,7 +324,7 @@ class AutomaticRecreationPolicyDialog(QDialog):
         )
         explanation.setWordWrap(True)
         layout.addWidget(explanation)
-        self.enabled = QCheckBox("Activar recreaciones automáticas")
+        self.enabled = _VisibleCheckBox("Activar recreaciones automáticas")
         self.enabled.setChecked(enabled)
         layout.addWidget(self.enabled)
         form = QFormLayout()
@@ -265,7 +335,7 @@ class AutomaticRecreationPolicyDialog(QDialog):
         form.addRow("Umbral del DSN", self.threshold)
         form.addRow("Tablas candidatas", QLabel(str(candidate_count)))
         layout.addLayout(form)
-        self.maintenance_window = QCheckBox(
+        self.maintenance_window = _VisibleCheckBox(
             "Ejecutar solamente dentro de una ventana de mantenimiento"
         )
         self.maintenance_window.setChecked(maintenance_window_enabled)
@@ -290,7 +360,7 @@ class AutomaticRecreationPolicyDialog(QDialog):
         configured_days = {int(value) for value in maintenance_weekdays}
         self.maintenance_days = {}
         for weekday, short_label in enumerate(("L", "M", "X", "J", "V", "S", "D")):
-            checkbox = QCheckBox(short_label)
+            checkbox = _VisibleCheckBox(short_label)
             checkbox.setChecked(weekday in configured_days)
             checkbox.setToolTip(DAY_LABELS[weekday])
             self.maintenance_days[weekday] = checkbox
@@ -645,9 +715,11 @@ class SettingsDialog(QDialog):
         self.refresh_time_2.setTime(
             second_time if second_time.isValid() else QTime(15, 0)
         )
-        self.tray = QCheckBox("Mantener Keeper en ejecución al cerrar la ventana")
+        self.tray = _VisibleCheckBox(
+            "Mantener Keeper en ejecución al cerrar la ventana"
+        )
         self.tray.setChecked(settings.minimize_to_tray)
-        self.start_with_windows = QCheckBox(
+        self.start_with_windows = _VisibleCheckBox(
             "Iniciar Keeper al iniciar sesión en Windows"
         )
         self.start_with_windows.setChecked(settings.start_with_windows)
@@ -655,11 +727,11 @@ class SettingsDialog(QDialog):
             "Se registra únicamente para su usuario y se abre minimizado en la "
             "bandeja. No instala servicios ni requiere permisos de administrador."
         )
-        self.automatic_recovery = QCheckBox(
+        self.automatic_recovery = _VisibleCheckBox(
             "Reanudar automáticamente recreaciones interrumpidas"
         )
         self.automatic_recovery.setChecked(settings.automatic_recovery)
-        self.automatic_backup_cleanup = QCheckBox(
+        self.automatic_backup_cleanup = _VisibleCheckBox(
             "Limpiar automáticamente backups heredados o retenidos"
         )
         self.automatic_backup_cleanup.setChecked(settings.automatic_backup_cleanup)
@@ -683,6 +755,8 @@ class SettingsDialog(QDialog):
         self.tabs.addTab(general, "General")
 
         impala = QWidget()
+        impala.setObjectName("SettingsImpalaPage")
+        impala.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         impala_form = QFormLayout(impala)
         self.dsn = KeeperComboBox()
         self.dsn.setEditable(True)
@@ -755,9 +829,11 @@ class SettingsDialog(QDialog):
                 max_parallel_stats=settings.max_parallel_stats,
                 max_parallel_light_operations=settings.max_parallel_light_operations,
             )
-        self.profile_enabled = QCheckBox("Perfil habilitado para ejecutar trabajos")
+        self.profile_enabled = _VisibleCheckBox(
+            "Perfil habilitado para ejecutar trabajos"
+        )
         self.profile_enabled.setChecked(active_profile.enabled)
-        self.profile_scheduler = QCheckBox(
+        self.profile_scheduler = _VisibleCheckBox(
             "Este perfil puede liderar recreaciones automáticas"
         )
         self.profile_scheduler.setChecked(active_profile.scheduler_enabled)
@@ -776,7 +852,9 @@ class SettingsDialog(QDialog):
         self.profile_refresh_2 = QTimeEdit()
         self.profile_refresh_2.setDisplayFormat("HH:mm")
         self.profile_refresh_2.setTime(QTime.fromString(profile_times[1], "HH:mm"))
-        self.profile_window = QCheckBox("Restringir a ventana de mantenimiento")
+        self.profile_window = _VisibleCheckBox(
+            "Restringir a ventana de mantenimiento"
+        )
         self.profile_window.setChecked(active_profile.maintenance_window_enabled)
         self.profile_window_start = QTimeEdit()
         self.profile_window_start.setDisplayFormat("HH:mm")
@@ -839,6 +917,7 @@ class SettingsDialog(QDialog):
         self.source_table.textChanged.connect(self._invalidate_catalog_test)
         impala_scroll = QScrollArea()
         impala_scroll.setObjectName("SettingsScrollArea")
+        impala_scroll.viewport().setObjectName("SettingsScrollViewport")
         impala_scroll.setWidgetResizable(True)
         impala_scroll.setFrameShape(QFrame.Shape.NoFrame)
         impala_scroll.setHorizontalScrollBarPolicy(
@@ -849,7 +928,7 @@ class SettingsDialog(QDialog):
 
         reminders = QWidget()
         reminders_layout = QVBoxLayout(reminders)
-        self.reminders_enabled = QCheckBox("Activar notificaciones")
+        self.reminders_enabled = _VisibleCheckBox("Activar notificaciones")
         self.reminders_enabled.setChecked(settings.reminders.enabled)
         self.reminders_enabled.stateChanged.connect(self._render_reminders)
         reminders_layout.addWidget(self.reminders_enabled)
@@ -914,6 +993,8 @@ class SettingsDialog(QDialog):
             QDialogButtonBox.StandardButton.Save
             | QDialogButtonBox.StandardButton.Cancel
         )
+        buttons.button(QDialogButtonBox.StandardButton.Save).setText("Guardar")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Cancelar")
         buttons.accepted.connect(self._save)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
@@ -1343,7 +1424,7 @@ class RecreateDialog(QDialog):
             self.copy_mode.addItem(
                 "Por particiones: reanudable con checkpoints", "partitions"
             )
-        self.compute = QCheckBox("Calcular estadísticas al finalizar")
+        self.compute = _VisibleCheckBox("Calcular estadísticas al finalizar")
         self.compute.setChecked(False)
         self.compute.setToolTip(
             "Opcional. Puede aumentar considerablemente la duración; también puede "

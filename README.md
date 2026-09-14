@@ -62,6 +62,10 @@ filas de todos los meses y una carga diaria todavía incompleta no oculta la úl
 del año. El cambio de contexto valida en segundo plano y comunica un eventual fallo dentro de la
 pantalla y la terminal, sin interrumpir con cuadros de diálogo o avisos de bandeja.
 
+La barra del catálogo muestra **DATOS AL · dd/mm/aaaa** con la fecha de medición central que
+realmente respalda las filas visibles. Esta fecha de negocio es independiente de la fecha y hora en
+que Keeper verificó o descargó el snapshot, mostrada en el estado lateral.
+
 ## Ejecución desde la aplicación
 
 Keeper no instala servicios ni procesos independientes. El planificador y la cola trabajan

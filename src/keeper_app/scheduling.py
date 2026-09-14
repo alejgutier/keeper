@@ -47,6 +47,24 @@ def format_bogota_timestamp(
     return parsed.strftime("%Y-%m-%d %H:%M:%S")
 
 
+def format_measurement_date(value: str) -> str:
+    """Format the source's measurement date without changing its calendar day.
+
+    ``fecha_medicion`` is the business date used by Impala to calculate table
+    age. It must not be shifted through a display timezone like Keeper's own
+    synchronization timestamps.
+    """
+
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return raw.replace("T", " ")[:10]
+    return parsed.strftime("%d/%m/%Y")
+
+
 def format_timezone_timestamp(
     value: str,
     timezone_name: str,

@@ -100,6 +100,7 @@ from .runtime import BatchProgress, BatchResult, KeeperRuntime
 from .scheduling import (
     catalog_refresh_due,
     format_bogota_timestamp,
+    format_measurement_date,
     format_timezone_timestamp,
     timezone_datetime,
     timezone_for_name,
@@ -992,6 +993,15 @@ class MainWindow(QMainWindow):
         self.catalog_owner_label.setObjectName("CatalogOwnerPill")
         controls.addWidget(self.catalog_owner_label)
         self._refresh_catalog_owner_label()
+        self.catalog_measurement_label = QLabel("DATOS AL · —")
+        self.catalog_measurement_label.setObjectName("CatalogMeasurementPill")
+        self.catalog_measurement_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.catalog_measurement_label.setMinimumWidth(170)
+        self.catalog_measurement_label.setFixedHeight(28)
+        self.catalog_measurement_label.setSizePolicy(
+            QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed
+        )
+        controls.addWidget(self.catalog_measurement_label)
         self.search = QLineEdit()
         self.search.setPlaceholderText("Tabla, zona o señal…")
         self.search.setClearButtonEnabled(True)
@@ -2529,6 +2539,44 @@ class MainWindow(QMainWindow):
                 )
             )
         self.catalog_owner_label.setToolTip(detail)
+
+    def _refresh_catalog_measurement_label(self) -> None:
+        if not hasattr(self, "catalog_measurement_label"):
+            return
+        state, refresh = self._catalog_source_state()
+        measured_at = str(refresh.get("measured_at") or "").strip()
+        measurement_date = format_measurement_date(measured_at)
+        if state in {"ready", "empty"} and measurement_date:
+            text = "DATOS AL · {}".format(measurement_date)
+            tone = "ready"
+            tooltip = (
+                "Fecha de medición central usada para calcular la edad y mostrar "
+                "este catálogo: {}. No es la hora en que Keeper sincronizó."
+                .format(measured_at.replace("T", " "))
+            )
+        elif state == "syncing":
+            text = "DATOS AL · CONSULTANDO…"
+            tone = "syncing"
+            tooltip = "Consultando la fecha de medición del DSN activo."
+        elif state == "failed":
+            text = "DATOS AL · SIN VALIDAR"
+            tone = "unavailable"
+            tooltip = (
+                "No hay información validada visible para este usuario y DSN."
+            )
+        else:
+            text = "DATOS AL · —"
+            tone = "unavailable"
+            tooltip = "Sin una fecha de medición validada para el contexto actual."
+        self.catalog_measurement_label.setText(text)
+        self.catalog_measurement_label.setToolTip(tooltip)
+        self.catalog_measurement_label.setProperty("tone", tone)
+        self.catalog_measurement_label.style().unpolish(
+            self.catalog_measurement_label
+        )
+        self.catalog_measurement_label.style().polish(
+            self.catalog_measurement_label
+        )
 
     def _visible_entries(self) -> List[CatalogEntry]:
         entries = self._owner_entries()
@@ -6716,6 +6764,7 @@ class MainWindow(QMainWindow):
         self.mode_label.setToolTip(tooltip)
 
     def _refresh_last_refresh(self) -> None:
+        self._refresh_catalog_measurement_label()
         dsn = self.runtime.settings.impala.dsn.strip() or "sin configurar"
         state, refresh = self._catalog_source_state()
         if state == "no_dsn":

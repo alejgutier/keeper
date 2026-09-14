@@ -287,6 +287,27 @@ QPushButton[sidePrimary="true"]:disabled {
     font-weight: 850;
     letter-spacing: 1px;
 }
+#CatalogMeasurementPill {
+    color: #49636F;
+    background: #F2F6F7;
+    border: 1px solid #D1DEE2;
+    border-radius: 8px;
+    min-height: 26px;
+    padding: 0 10px;
+    font-size: 9px;
+    font-weight: 850;
+    letter-spacing: 0.5px;
+}
+#CatalogMeasurementPill[tone="ready"] {
+    color: #086B63;
+    background: #E2F7F0;
+    border-color: #A9DDD0;
+}
+#CatalogMeasurementPill[tone="syncing"] {
+    color: #08677A;
+    background: #DDF6FA;
+    border-color: #9CDCE7;
+}
 QPushButton[filterActive="true"] {
     color: #08677A;
     background: #DDF6FA;
@@ -316,6 +337,15 @@ QDateTimeEdit:disabled, QTextEdit:disabled, QPlainTextEdit:disabled {
     background: #E7ECEE;
     color: #77858D;
     border-color: #D3DCDF;
+}
+QCheckBox {
+    color: #20313E;
+    spacing: 8px;
+}
+QCheckBox:disabled { color: #819099; }
+QCheckBox[visibleIndicator="true"]::indicator {
+    width: 18px;
+    height: 18px;
 }
 
 /* Explicit popup palette: QComboBox menus are separate top-level windows. */
@@ -812,6 +842,13 @@ QTabWidget::pane {
     border: 1px solid #C7D4D9;
     background: #FFFFFF;
     top: -1px;
+}
+#SettingsScrollArea,
+#SettingsScrollViewport,
+#SettingsImpalaPage {
+    background: #F5F8F9;
+    color: #13202D;
+    border: none;
 }
 QTabBar::tab {
     background: #E8EEF0;
