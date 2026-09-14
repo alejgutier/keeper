@@ -24,6 +24,7 @@ from keeper_engine import (
 
 from .config import (
     AppSettings,
+    DsnOperationalProfile,
     ImpalaSettings,
     SettingsStore,
     app_data_dir,
@@ -94,8 +95,8 @@ class KeeperRuntime:
                 configured_dsn.casefold(), configured_dsn
             )
         else:
-            # Creating a profile is permitted only for the first-run automatic
-            # choice. Every later DSN switch must target a saved profile.
+            # First run also gets an explicit profile, so work is always bound
+            # to one connection even before the settings dialog is opened.
             selected_dsn = choose_impala_dsn(self.impala_dsns)
             if selected_dsn:
                 self.settings.profile_for_dsn(selected_dsn, create=True)
@@ -201,11 +202,15 @@ class KeeperRuntime:
             self.settings_store.save(settings)
 
     def select_impala_dsn(self, dsn: str) -> bool:
-        """Persist one of the detected DSNs without connecting on the UI thread."""
+        """Persist one detected DSN without forcing a settings-dialog detour.
+
+        A newly discovered connection receives conservative product defaults,
+        never a copy of the active connection's paths or scheduling limits.
+        The catalog refresh that follows this call performs the real connection
+        and source-table validation away from the UI thread.
+        """
         candidate = validate_impala_dsn(dsn)
-        detected = {
-            value.casefold(): value for value in self.impala_dsns
-        }
+        detected = {value.casefold(): value for value in self.impala_dsns}
         selected = detected.get(candidate.casefold())
         known_automation_dsns = {
             value.dsn.casefold()
@@ -234,20 +239,32 @@ class KeeperRuntime:
                 "automatización guardada."
             )
         selected = selected or candidate
-        if selected == self.settings.impala.dsn:
+        if selected.casefold() == self.settings.impala.dsn.casefold():
             return False
+        created_profile: Optional[DsnOperationalProfile] = None
         if self.settings.profile_for_dsn(selected) is None:
-            raise ValueError(
-                "El DSN {} todavía no tiene perfil operativo. Ábralo en "
-                "Configuración > Impala, valide su tabla central y guárdelo."
-                .format(selected)
-            )
+            if selected.casefold() not in detected:
+                raise ValueError(
+                    "El DSN {} no está disponible y tampoco tiene un perfil "
+                    "operativo guardado.".format(selected)
+                )
+            # Deliberately instantiate clean defaults here. Using
+            # profile_for_dsn(create=True) would clone the currently active
+            # profile and could leak a catalog or temporary zone across DSNs.
+            created_profile = DsnOperationalProfile(dsn=selected)
+            self.settings.dsn_profiles.append(created_profile)
         previous_impala = self.settings.impala
         self.settings.apply_profile_to_active_impala(selected)
         try:
             self.settings = self.settings_store.save_user_settings(self.settings)
         except Exception:
             self.settings.impala = previous_impala
+            if created_profile is not None:
+                self.settings.dsn_profiles = [
+                    profile
+                    for profile in self.settings.dsn_profiles
+                    if profile is not created_profile
+                ]
             raise
         return True
 

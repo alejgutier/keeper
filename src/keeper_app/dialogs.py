@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QDateEdit,
     QDialog,
     QDialogButtonBox,
+    QFrame,
     QFormLayout,
     QHBoxLayout,
     QHeaderView,
@@ -20,6 +21,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QStyle,
     QStyleOptionSpinBox,
@@ -584,7 +586,13 @@ class SettingsDialog(QDialog):
         self.setWindowTitle(
             "Recordatorios de Keeper" if reminders_only else "Configuración de Keeper"
         )
-        self.resize(820, 570 if reminders_only else 790)
+        preferred_height = 570 if reminders_only else 680
+        screen = self.screen()
+        available_height = (
+            screen.availableGeometry().height() if screen is not None else preferred_height
+        )
+        self.resize(820, min(preferred_height, max(480, available_height - 72)))
+        self.setMinimumSize(680, 460)
         self._settings = deepcopy(settings)
         self._catalog_test_callback = catalog_test_callback
         self._catalog_owner = catalog_owner.strip() or settings.default_owner
@@ -600,7 +608,7 @@ class SettingsDialog(QDialog):
         self._profile_source_dsn = settings.impala.dsn.strip()
         root = QVBoxLayout(self)
         self.tabs = QTabWidget()
-        root.addWidget(self.tabs)
+        root.addWidget(self.tabs, 1)
 
         general = QWidget()
         form = QFormLayout(general)
@@ -829,7 +837,15 @@ class SettingsDialog(QDialog):
         self.dsn.currentTextChanged.connect(self._invalidate_catalog_test)
         self.dsn.currentIndexChanged.connect(self._load_dsn_profile)
         self.source_table.textChanged.connect(self._invalidate_catalog_test)
-        self.tabs.addTab(impala, "Impala")
+        impala_scroll = QScrollArea()
+        impala_scroll.setObjectName("SettingsScrollArea")
+        impala_scroll.setWidgetResizable(True)
+        impala_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        impala_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        impala_scroll.setWidget(impala)
+        self.tabs.addTab(impala_scroll, "Impala")
 
         reminders = QWidget()
         reminders_layout = QVBoxLayout(reminders)

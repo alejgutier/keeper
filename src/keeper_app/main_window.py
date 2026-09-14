@@ -998,9 +998,16 @@ class MainWindow(QMainWindow):
         self.search.textChanged.connect(self._catalog_search_changed)
         controls.addWidget(self.search, 1)
         controls.addStretch(1)
-        self.automatic_policy_button = QPushButton("☆  Automática")
+        self.automatic_policy_button = QPushButton("☆  AUTO · 0")
         self.automatic_policy_button.setObjectName("AutomaticPolicyButton")
         self.automatic_policy_button.setFixedHeight(28)
+        self.automatic_policy_button.setMinimumWidth(112)
+        self.automatic_policy_button.setSizePolicy(
+            QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed
+        )
+        self.automatic_policy_button.setAccessibleName(
+            "Centro de recreación automática"
+        )
         self.automatic_policy_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.automatic_policy_button.clicked.connect(
             self._edit_automatic_recreation_policy
@@ -1015,8 +1022,11 @@ class MainWindow(QMainWindow):
         )
         self.pending_label.clicked.connect(self._show_pending_changes)
         controls.addWidget(self.pending_label)
-        self.select_all_button = QPushButton("✓  Seleccionar visibles")
+        self.select_all_button = QPushButton("✓  Visibles")
         self.select_all_button.setFixedHeight(28)
+        self.select_all_button.setToolTip(
+            "Seleccionar o deseleccionar todas las tablas visibles"
+        )
         self.select_all_button.clicked.connect(self._toggle_all_visible)
         controls.addWidget(self.select_all_button)
         layout.addWidget(controls_host)
@@ -2377,6 +2387,7 @@ class MainWindow(QMainWindow):
         if not selected or selected.casefold() == current.casefold():
             self._populate_dsns()
             return
+        had_profile = self.runtime.settings.profile_for_dsn(selected) is not None
         try:
             changed = self.runtime.select_impala_dsn(selected)
         except (OSError, TypeError, ValueError) as error:
@@ -2387,14 +2398,25 @@ class MainWindow(QMainWindow):
         if not changed:
             return
         self._append_terminal(
-            "SUCCESS", "ODBC", "DSN activo cambiado a {}".format(selected)
+            "SUCCESS",
+            "ODBC",
+            (
+                "DSN activo cambiado a {}".format(selected)
+                if had_profile
+                else "DSN activo cambiado a {} · perfil base independiente creado"
+                .format(selected)
+            ),
         )
         # Hide the previous source immediately.  The newly selected DSN only
         # earns a visible catalog after its own query succeeds.
         self._populate_owners(self._active_owner)
         self.refresh_views()
         self.statusBar().showMessage(
-            "Validando {} con el usuario {}…".format(selected, self._active_owner)
+            "{} {} con el usuario {}…".format(
+                "Validando" if had_profile else "Preparando",
+                selected,
+                self._active_owner,
+            )
         )
         self.refresh_catalog(self._active_owner, manual=True)
 
@@ -2761,7 +2783,7 @@ class MainWindow(QMainWindow):
         )
         if effective_policy.enabled:
             self.automatic_policy_button.setText(
-                "★  Automática · {}".format(count)
+                "★  AUTO · {}".format(count)
             )
             self.automatic_policy_button.setStyleSheet(
                 "color:#6B4700; background:#FFF2BF; border:1px solid #D9A514; "
@@ -2770,7 +2792,7 @@ class MainWindow(QMainWindow):
             state = "activa"
         else:
             self.automatic_policy_button.setText(
-                "☆  Automática · {}".format(count)
+                "☆  AUTO · {}".format(count)
             )
             self.automatic_policy_button.setStyleSheet("")
             state = (
@@ -4100,10 +4122,17 @@ class MainWindow(QMainWindow):
         )
         if pending:
             conflicts = sum(1 for change in pending if change["state"] == "conflict")
-            text = "{} cambio(s) local(es)".format(len(pending))
+            text = "Cambios · {}".format(len(pending))
             if conflicts:
-                text += " · {} conflicto(s)".format(conflicts)
+                text = "Conflictos · {}".format(conflicts)
             self.pending_label.setText(text)
+            self.pending_label.setToolTip(
+                "{} cambio(s) local(es) pendiente(s){}; pulse para revisarlos."
+                .format(
+                    len(pending),
+                    " · {} conflicto(s)".format(conflicts) if conflicts else "",
+                )
+            )
             self.pending_label.setProperty("hasConflicts", bool(conflicts))
             self.pending_label.style().unpolish(self.pending_label)
             self.pending_label.style().polish(self.pending_label)

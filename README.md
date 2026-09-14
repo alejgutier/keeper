@@ -87,9 +87,11 @@ dueño y el candado físico de la tabla continúa siendo la última barrera dura
 `Configuración > Impala` resuelve un perfil independiente para el DSN seleccionado. Cada perfil
 conserva su tabla central, zona temporal, timeout, zona horaria, horas de actualización, umbral de
 edad, ventana de mantenimiento, habilitación del planificador y límites de concurrencia. Cambiar el
-DSN activo carga su perfil exacto; Keeper bloquea un DSN sin perfil en lugar de heredar valores de
-otra conexión. Los archivos antiguos se migran creando perfiles para el DSN activo y cada conexión
-ya utilizada por una estrella.
+DSN activo carga su perfil exacto. Si el selector rápido encuentra un DSN instalado que aún no tiene
+perfil, crea uno base con valores limpios y valida su catálogo en segundo plano, sin abrir
+Configuración ni heredar rutas de otra conexión. Los DSN que no estén disponibles continúan
+bloqueados. Los archivos antiguos se migran creando perfiles para el DSN activo y cada conexión ya
+utilizada por una estrella.
 
 ## Zona temporal de recreacion
 
