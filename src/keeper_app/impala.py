@@ -214,10 +214,11 @@ class ImpalaCatalogSynchronizer:
     def snapshot_sql(self, owner: str, row_limit: Optional[int] = None) -> str:
         table = self.source_table.sql
         owner_literal = sql_literal(validate_principal(owner.strip()))
-        # Every DSN can publish on a different cadence. Choose its newest
-        # available partition instead of assuming that all connections already
-        # have a load in the workstation's current month. The LIMIT never
-        # restricts the user's catalog rows; only test_source adds a final limit.
+        # Keep the business boundary on the current ingestion period. Within
+        # that period, ignore an incomplete daily partition with no measurement
+        # date and use the newest published day that is actually consumable.
+        # The LIMIT never restricts the user's catalog rows; only test_source
+        # adds a final limit.
         statement = f"""
 WITH latest_ingestion AS (
     SELECT
@@ -225,10 +226,13 @@ WITH latest_ingestion AS (
         ingestion_month,
         ingestion_day
     FROM {table}
+    WHERE ingestion_year = year(now())
+      AND ingestion_month = month(now())
     GROUP BY
         ingestion_year,
         ingestion_month,
         ingestion_day
+    HAVING MAX(fecha_medicion) IS NOT NULL
     ORDER BY
         ingestion_year DESC,
         ingestion_month DESC,
@@ -251,6 +255,8 @@ latest_partition AS (
         ON t.ingestion_year = i.ingestion_year
        AND t.ingestion_month = i.ingestion_month
        AND t.ingestion_day = i.ingestion_day
+    WHERE t.ingestion_year = year(now())
+      AND t.ingestion_month = month(now())
 ),
 latest_measurement AS (
     SELECT
