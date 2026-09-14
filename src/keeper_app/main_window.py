@@ -1756,22 +1756,26 @@ class MainWindow(QMainWindow):
         history_header = self.history_table.horizontalHeader()
         history_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         self.history_table.setColumnWidth(0, 28)
+        # El equipo sigue disponible como filtro, en la exportación y en el
+        # detalle del trabajo, pero no compite con la tabla ni con las fechas.
+        self.history_table.setColumnHidden(3, True)
         for column, width in (
             (1, 152),
-            (2, 92),
-            (3, 122),
-            (4, 155),
-            (5, 112),
-            (7, 145),
-            (8, 92),
+            (2, 62),
+            (4, 105),
+            (5, 92),
+            (6, 340),
+            (7, 84),
+            (8, 78),
             (9, 152),
-            (10, 190),
         ):
             history_header.setSectionResizeMode(
                 column, QHeaderView.ResizeMode.Interactive
             )
             self.history_table.setColumnWidth(column, width)
-        history_header.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        # El error completo vive también en el tooltip y en el panel de detalle,
+        # así que esta es la columna que puede absorber el espacio restante.
+        history_header.setSectionResizeMode(10, QHeaderView.ResizeMode.Stretch)
         self.history_table.setSortingEnabled(True)
         history_header.setSortIndicatorShown(True)
         history_header.setSectionsClickable(True)
