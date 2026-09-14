@@ -91,6 +91,20 @@ class ReminderEvaluator:
             reverse=True,
         )
 
+    def watch_candidates(self, entries: Iterable[CatalogEntry]) -> List[TableRisk]:
+        """Return only tables that currently belong in the risk watchlist.
+
+        Reminder rules may intentionally use a lower age for scheduled notices,
+        but that must not keep recently recreated tables in Vigilancia. The
+        watchlist starts at Keeper's early-warning band (10 days), or at the
+        configured risk threshold when it is lower.
+        """
+
+        return self.candidates(
+            entries,
+            minimum_age_days=min(10, self.risk_window_start),
+        )
+
     def notification_due(
         self,
         now: datetime,

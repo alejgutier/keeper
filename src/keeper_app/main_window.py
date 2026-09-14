@@ -100,6 +100,7 @@ from .queueing import QueueItem
 from .runtime import BatchProgress, BatchResult, KeeperRuntime
 from .scheduling import (
     catalog_refresh_due,
+    catalog_slot_completion_at,
     format_bogota_timestamp,
     format_measurement_date,
     format_timezone_timestamp,
@@ -1567,9 +1568,21 @@ class MainWindow(QMainWindow):
         self.queue_table.setAlternatingRowColors(True)
         self.queue_table.verticalHeader().setVisible(False)
         queue_header = self.queue_table.horizontalHeader()
+        for column, width in (
+            (0, 86),
+            (1, 108),
+            (2, 175),
+            (4, 116),
+            (5, 155),
+            (6, 132),
+            (7, 72),
+            (8, 205),
+        ):
+            queue_header.setSectionResizeMode(
+                column, QHeaderView.ResizeMode.Interactive
+            )
+            self.queue_table.setColumnWidth(column, width)
         queue_header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        queue_header.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
-        queue_header.setSectionResizeMode(8, QHeaderView.ResizeMode.Stretch)
         self.queue_table.setSortingEnabled(True)
         queue_header.setSortIndicatorShown(True)
         queue_header.setSectionsClickable(True)
@@ -1608,11 +1621,21 @@ class MainWindow(QMainWindow):
         self.recovery_button = QPushButton("↺  Recuperar ahora")
         self.recovery_button.setProperty("recovery", True)
         self.recovery_button.clicked.connect(lambda: self._start_recovery(False))
+        self.recovery_discard_button = QPushButton("Descartar pendientes")
+        self.recovery_discard_button.setProperty("danger", True)
+        self.recovery_discard_button.setToolTip(
+            "Cancelar avisos de recuperación obsoletos sin ejecutar SQL en Impala"
+        )
+        self.recovery_discard_button.setEnabled(False)
+        self.recovery_discard_button.clicked.connect(
+            self._dismiss_pending_recoveries
+        )
         history_header_row.addWidget(title)
         history_header_row.addSpacing(10)
         history_header_row.addWidget(trace_hint)
         history_header_row.addStretch(1)
         history_header_row.addWidget(self.recovery_count_label)
+        history_header_row.addWidget(self.recovery_discard_button)
         history_header_row.addWidget(self.recovery_button)
         layout.addLayout(history_header_row)
 
@@ -1637,9 +1660,27 @@ class MainWindow(QMainWindow):
             self.history_filter_operation.setItemData(index, value)
         self.history_filter_status = KeeperComboBox()
         self.history_filter_status.addItems(
-            ("Todos los resultados", "Completado", "Fallido", "En ejecución", "Recuperación pendiente", "Revertido")
+            (
+                "Todos los resultados",
+                "Completado",
+                "Fallido",
+                "En ejecución",
+                "Recuperación pendiente",
+                "Revertido",
+                "Descartado",
+            )
         )
-        for index, value in enumerate(("", "succeeded", "failed", "running", "recovery_required", "rolled_back")):
+        for index, value in enumerate(
+            (
+                "",
+                "succeeded",
+                "failed",
+                "running",
+                "recovery_required",
+                "rolled_back",
+                "canceled",
+            )
+        ):
             self.history_filter_status.setItemData(index, value)
         for widget in (
             self.history_filter_user,
@@ -1714,11 +1755,23 @@ class MainWindow(QMainWindow):
         )
         history_header = self.history_table.horizontalHeader()
         history_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        self.history_table.setColumnWidth(0, 30)
+        self.history_table.setColumnWidth(0, 28)
+        for column, width in (
+            (1, 152),
+            (2, 92),
+            (3, 122),
+            (4, 155),
+            (5, 112),
+            (7, 145),
+            (8, 92),
+            (9, 152),
+            (10, 190),
+        ):
+            history_header.setSectionResizeMode(
+                column, QHeaderView.ResizeMode.Interactive
+            )
+            self.history_table.setColumnWidth(column, width)
         history_header.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
-        history_header.setSectionResizeMode(8, QHeaderView.ResizeMode.Fixed)
-        self.history_table.setColumnWidth(8, 92)
-        history_header.setSectionResizeMode(10, QHeaderView.ResizeMode.Stretch)
         self.history_table.setSortingEnabled(True)
         history_header.setSortIndicatorShown(True)
         history_header.setSectionsClickable(True)
@@ -1923,15 +1976,18 @@ class MainWindow(QMainWindow):
         page = QWidget()
         page.setObjectName("Page")
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(22, 12, 22, 12)
-        layout.setSpacing(8)
+        layout.setContentsMargins(16, 6, 16, 7)
+        layout.setSpacing(4)
 
         title_row = QHBoxLayout()
         titles = QVBoxLayout()
+        titles.setSpacing(0)
         eyebrow = QLabel("KEEPER  /  AUTOMATIZACIÓN")
         eyebrow.setObjectName("TopEyebrow")
+        eyebrow.hide()
         title = QLabel("Centro de automatización")
         title.setObjectName("PageTitle")
+        title.setStyleSheet("font-size:18px;")
         self.automation_subtitle = QLabel()
         self.automation_subtitle.setObjectName("PageSubtitle")
         titles.addWidget(eyebrow)
@@ -1959,15 +2015,16 @@ class MainWindow(QMainWindow):
 
         self.automation_policy_banner = QFrame()
         self.automation_policy_banner.setObjectName("AutomationPolicyBanner")
+        self.automation_policy_banner.setMaximumHeight(46)
         banner_layout = QHBoxLayout(self.automation_policy_banner)
-        banner_layout.setContentsMargins(15, 9, 15, 9)
+        banner_layout.setContentsMargins(12, 4, 12, 4)
         banner_copy = QVBoxLayout()
-        banner_copy.setSpacing(2)
+        banner_copy.setSpacing(0)
         self.automation_policy_state = QLabel()
         self.automation_policy_state.setObjectName("AutomationPolicyState")
         self.automation_policy_detail = QLabel()
         self.automation_policy_detail.setObjectName("AutomationPolicyDetail")
-        self.automation_policy_detail.setWordWrap(True)
+        self.automation_policy_detail.setWordWrap(False)
         banner_copy.addWidget(self.automation_policy_state)
         banner_copy.addWidget(self.automation_policy_detail)
         banner_layout.addLayout(banner_copy, 1)
@@ -1993,6 +2050,9 @@ class MainWindow(QMainWindow):
             active_metric,
             blocked_metric,
         ):
+            metric.setFixedHeight(46)
+            metric.layout().setContentsMargins(11, 3, 11, 3)
+            metric.layout().setSpacing(0)
             metrics.addWidget(metric, 1)
         layout.addLayout(metrics)
 
@@ -2087,7 +2147,7 @@ class MainWindow(QMainWindow):
         self.automation_table.setShowGrid(False)
         self.automation_table.setIconSize(QSize(24, 24))
         self.automation_table.verticalHeader().setVisible(False)
-        self.automation_table.verticalHeader().setDefaultSectionSize(42)
+        self.automation_table.verticalHeader().setDefaultSectionSize(36)
         automation_header = self.automation_table.horizontalHeader()
         automation_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         self.automation_table.setColumnWidth(0, 42)
@@ -3467,15 +3527,26 @@ class MainWindow(QMainWindow):
         elif (
             journal_is_current
             and journal_status
-            in {"failed", "interrupted", "recovery_required", "rolled_back"}
+            in {
+                "failed",
+                "interrupted",
+                "recovery_required",
+                "rolled_back",
+                "canceled",
+            }
         ):
             state_key = "review"
-            state = "Revertida" if journal_status == "rolled_back" else "Revisión"
+            state = {
+                "rolled_back": "Revertida",
+                "canceled": "Cancelada",
+            }.get(journal_status, "Revisión")
             detail = str(
                 (journal_job or {}).get("error")
                 or (
                     "El último ciclo fue revertido de forma segura"
                     if journal_status == "rolled_back"
+                    else "La recuperación fue descartada por el usuario"
+                    if journal_status == "canceled"
                     else "El último ciclo requiere revisión"
                 )
             )
@@ -5184,6 +5255,7 @@ class MainWindow(QMainWindow):
             )
             for column, (value, sort_value) in enumerate(zip(values, sort_values)):
                 cell = SortableTableItem(value, sort_value)
+                cell.setToolTip(str(value))
                 if column == 0:
                     cell.setData(Qt.ItemDataRole.UserRole, item.queue_id)
                 if column in {0, 1, 2, 4, 6, 7}:
@@ -5443,10 +5515,14 @@ class MainWindow(QMainWindow):
                     and not active_jobs
                 )
         if hasattr(self, "recovery_button"):
+            has_recoveries = bool(self.runtime.pending_recoveries())
             self.recovery_button.setEnabled(
                 not self._busy
                 and not self._queue_workers
-                and bool(self.runtime.pending_recoveries())
+                and has_recoveries
+            )
+            self.recovery_discard_button.setEnabled(
+                not self._busy and not self._queue_workers and has_recoveries
             )
         self._update_execution_footer()
 
@@ -5525,6 +5601,66 @@ class MainWindow(QMainWindow):
                 self.elapsed_time_label.style().unpolish(self.elapsed_time_label)
                 self.elapsed_time_label.style().polish(self.elapsed_time_label)
         self._update_execution_footer()
+
+    def _dismiss_pending_recoveries(self) -> None:
+        if self._busy or self._queue_workers:
+            return
+        recoveries = self.runtime.pending_recoveries()
+        if not recoveries:
+            self._refresh_history()
+            return
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Keeper · Descartar recuperaciones")
+        dialog.setIcon(QMessageBox.Icon.Warning)
+        dialog.setText(
+            "¿Descartar {} recuperación(es) pendiente(s)?".format(
+                len(recoveries)
+            )
+        )
+        dialog.setInformativeText(
+            "Keeper dejará de reintentarlas y las conservará en el Historial "
+            "como descartadas.\n\nEsta acción no ejecuta SQL ni elimina tablas "
+            "temporales o backups en Impala. Úsela únicamente para registros "
+            "obsoletos que ya fueron revisados."
+        )
+        dismiss_button = dialog.addButton(
+            "Descartar recuperaciones",
+            QMessageBox.ButtonRole.DestructiveRole,
+        )
+        dialog.addButton(QMessageBox.StandardButton.Cancel)
+        dialog.exec()
+        if dialog.clickedButton() is not dismiss_button:
+            return
+        dismissed = self.runtime.dismiss_pending_recoveries(
+            str(recovery.get("id") or "") for recovery in recoveries
+        )
+        for recovery in dismissed:
+            request = recovery.get("request") or {}
+            source_dsn = str(request.get("source_dsn") or "").strip()
+            schedule_slot = str(request.get("schedule_slot") or "").strip()
+            if (
+                source_dsn
+                and schedule_slot
+                and request.get("request_source") == "automatic"
+            ):
+                self._complete_automatic_recreation_cycle(
+                    str(recovery.get("table_name") or ""),
+                    source_dsn=source_dsn,
+                    explicit_slot=schedule_slot,
+                    outcome="canceled",
+                    job_id=str(recovery.get("id") or ""),
+                )
+        self._append_terminal(
+            "WARNING",
+            "Recovery",
+            "{} recuperación(es) descartadas por el usuario; no se ejecutó "
+            "ninguna acción en Impala".format(len(dismissed)),
+        )
+        self.refresh_views()
+        self.statusBar().showMessage(
+            "{} recuperación(es) descartadas".format(len(dismissed)),
+            6000,
+        )
 
     def _start_recovery(self, automatic: bool = False) -> None:
         recoveries = self.runtime.pending_recoveries(automatic_only=automatic)
@@ -5866,9 +6002,14 @@ class MainWindow(QMainWindow):
         if hasattr(self, "catalog_empty_retry"):
             self.catalog_empty_retry.setEnabled(not busy)
         if hasattr(self, "recovery_button"):
+            has_recoveries = bool(self.runtime.pending_recoveries())
             self.recovery_button.setEnabled(
                 not busy
-                and bool(self.runtime.pending_recoveries())
+                and not self._queue_workers
+                and has_recoveries
+            )
+            self.recovery_discard_button.setEnabled(
+                not busy and not self._queue_workers and has_recoveries
             )
         self._update_live_indicator()
         self._selection_changed()
@@ -6321,6 +6462,9 @@ class MainWindow(QMainWindow):
         self.recovery_button.setEnabled(
             not self._busy and not self._queue_workers and pending_recoveries > 0
         )
+        self.recovery_discard_button.setEnabled(
+            not self._busy and not self._queue_workers and pending_recoveries > 0
+        )
         self._visible_history_jobs = jobs
         self._history_job_ids = [job["id"] for job in jobs]
         sort_column = self.history_table.horizontalHeader().sortIndicatorSection()
@@ -6340,7 +6484,8 @@ class MainWindow(QMainWindow):
             "interrupted": 2,
             "failed": 3,
             "rolled_back": 4,
-            "succeeded": 5,
+            "canceled": 5,
+            "succeeded": 6,
         }
         for row, job in enumerate(jobs):
             values = (
@@ -6356,6 +6501,7 @@ class MainWindow(QMainWindow):
                     "recovery_required": "recuperación pendiente",
                     "interrupted": "interrumpido",
                     "rolled_back": "revertido con seguridad",
+                    "canceled": "descartado",
                     "failed": "fallido",
                     "running": "en ejecución",
                 }.get(job["status"], job["status"]),
@@ -6378,6 +6524,7 @@ class MainWindow(QMainWindow):
             )
             for column, (value, sort_value) in enumerate(zip(values, sort_values)):
                 item = SortableTableItem(value, sort_value)
+                item.setToolTip(str(value))
                 if column == 0:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                     item.setData(Qt.ItemDataRole.UserRole, job["id"])
@@ -6579,7 +6726,7 @@ class MainWindow(QMainWindow):
             self.runtime.settings.risk_window_start_day,
             self.runtime.settings.risk_window_end_day,
         )
-        risks = evaluator.candidates(self._owner_entries())
+        risks = evaluator.watch_candidates(self._owner_entries())
         start_day = self.runtime.settings.risk_window_start_day
         end_day = self.runtime.settings.risk_window_end_day
         soon = sum(1 for risk in risks if 10 <= risk.entry.age_days < start_day)
@@ -6587,11 +6734,12 @@ class MainWindow(QMainWindow):
             1 for risk in risks if start_day <= risk.entry.age_days <= end_day
         )
         critical = sum(1 for risk in risks if risk.entry.age_days > end_day)
+        attention_start = min(10, start_day)
         self._watch_table_names = [risk.entry.table_name for risk in risks]
         self.open_watch_button.setEnabled(bool(risks))
         self.watch_policy_label.setText(
-            "Usuario {} · ventana de riesgo {}–{} días · catálogo completo".format(
-                self._active_owner, start_day, end_day
+            "Usuario {} · atención vigente desde {} días · riesgo {}–{} días".format(
+                self._active_owner, attention_start, start_day, end_day
             )
         )
         self.watch_summary_count.setText(
@@ -7182,7 +7330,7 @@ class MainWindow(QMainWindow):
                 if self.runtime.settings.profile_for_dsn(active_dsn) is not None
                 else self.runtime.settings.refresh_times
             ),
-            refresh.get("loaded_at") if refresh else None,
+            catalog_slot_completion_at(refresh) if refresh else None,
             self._last_sync_attempt_at,
             timezone_name=(
                 self.runtime.settings.profile_for_dsn(active_dsn).timezone_name
@@ -7260,7 +7408,7 @@ class MainWindow(QMainWindow):
                     tzinfo=None
                 ),
                 profile.refresh_times,
-                str(refresh.get("loaded_at") or "") or None,
+                catalog_slot_completion_at(refresh),
                 last_attempt,
                 timezone_name=profile.timezone_name,
             ):

@@ -5,7 +5,7 @@ import sqlite3
 import threading
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Mapping, Optional, Union
+from typing import Any, Iterable, Mapping, Optional, Union
 
 from .models import JobStatus, Operation, StepStatus
 
@@ -470,7 +470,7 @@ class JobJournal:
                 FROM jobs j
                 INNER JOIN recreation_recovery r ON r.job_id = j.id
                 WHERE j.operation=? AND j.status IN (?, ?)
-                      AND r.state NOT IN (?, ?, ?)
+                      AND r.state NOT IN (?, ?, ?, ?)
                 ORDER BY j.created_at
                 """,
                 (
@@ -480,6 +480,7 @@ class JobJournal:
                     "completed",
                     "rolled_back",
                     "aborted",
+                    "dismissed",
                 ),
             ).fetchall()
         values = []
@@ -490,6 +491,95 @@ class JobJournal:
                 continue
             values.append(value)
         return values
+
+    def dismiss_recoverable_recreations(
+        self,
+        job_ids: Iterable[str] = (),
+    ) -> tuple[str, ...]:
+        """Cancel selected local recovery records without executing Impala SQL.
+
+        This deliberately archives only jobs already marked interrupted or as
+        requiring recovery. Physical assets are left untouched and the action
+        remains visible in the audit log.
+        """
+
+        requested = {str(value).strip() for value in job_ids if str(value).strip()}
+        timestamp = _now()
+        reason = (
+            "Recuperación descartada por el usuario; no se ejecutó ninguna "
+            "acción en Impala"
+        )
+        with self._lock, self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT j.id
+                FROM jobs j
+                INNER JOIN recreation_recovery r ON r.job_id = j.id
+                WHERE j.operation=? AND j.status IN (?, ?)
+                      AND r.state NOT IN (?, ?, ?, ?)
+                ORDER BY j.created_at
+                """,
+                (
+                    Operation.RECREATE.value,
+                    JobStatus.INTERRUPTED.value,
+                    JobStatus.RECOVERY_REQUIRED.value,
+                    "completed",
+                    "rolled_back",
+                    "aborted",
+                    "dismissed",
+                ),
+            ).fetchall()
+            selected = tuple(
+                str(row[0])
+                for row in rows
+                if not requested or str(row[0]) in requested
+            )
+            if not selected:
+                return ()
+            connection.executemany(
+                """
+                UPDATE recreation_recovery
+                SET state=?, recovery_error=?, updated_at=?
+                WHERE job_id=?
+                """,
+                (
+                    ("dismissed", reason, timestamp, job_id)
+                    for job_id in selected
+                ),
+            )
+            connection.executemany(
+                """
+                UPDATE jobs
+                SET status=?, finished_at=?, error=?
+                WHERE id=?
+                """,
+                (
+                    (JobStatus.CANCELED.value, timestamp, reason, job_id)
+                    for job_id in selected
+                ),
+            )
+            connection.executemany(
+                """
+                INSERT INTO terminal_logs(
+                    job_id, created_at, level, step_key, message, details_json
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    (
+                        job_id,
+                        timestamp,
+                        "WARNING",
+                        "recovery_dismissed",
+                        reason,
+                        json.dumps(
+                            {"action": "user_dismissed_recovery"},
+                            ensure_ascii=False,
+                        ),
+                    )
+                    for job_id in selected
+                ),
+            )
+        return selected
 
     def get_job(self, job_id: str) -> Optional[dict[str, Any]]:
         with self._connect() as connection:

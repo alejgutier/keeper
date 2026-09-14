@@ -505,6 +505,31 @@ class KeeperRuntime:
             == expected_dsn
         ]
 
+    def dismiss_pending_recoveries(
+        self,
+        job_ids: Iterable[str] = (),
+    ) -> List[Dict[str, Any]]:
+        """Archive recoveries the user explicitly identified as obsolete."""
+
+        requested = {str(value).strip() for value in job_ids if str(value).strip()}
+        recoveries = [
+            recovery
+            for recovery in self.pending_recoveries()
+            if not requested or str(recovery.get("id") or "") in requested
+        ]
+        if not recoveries:
+            return []
+        dismissed = set(
+            self.journal.dismiss_recoverable_recreations(
+                str(recovery.get("id") or "") for recovery in recoveries
+            )
+        )
+        return [
+            recovery
+            for recovery in recoveries
+            if str(recovery.get("id") or "") in dismissed
+        ]
+
     def pending_recovery_for_table(
         self,
         table_name: str,

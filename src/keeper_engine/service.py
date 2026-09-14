@@ -2130,6 +2130,7 @@ class MaintenanceEngine:
             JobStatus.INTERRUPTED.value,
             JobStatus.RECOVERY_REQUIRED.value,
             JobStatus.ROLLED_BACK.value,
+            JobStatus.CANCELED.value,
         }
 
     @classmethod

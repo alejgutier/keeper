@@ -30,6 +30,7 @@ class JobStatus(StringEnum):
     INTERRUPTED = "interrupted"
     RECOVERY_REQUIRED = "recovery_required"
     ROLLED_BACK = "rolled_back"
+    CANCELED = "canceled"
 
 
 class StepStatus(StringEnum):
@@ -52,6 +53,7 @@ class RecreateState(StringEnum):
     ROLLED_BACK = "rolled_back"
     MANUAL_REVIEW = "manual_review"
     ABORTED = "aborted"
+    DISMISSED = "dismissed"
     BACKUP_REMOVED = "backup_removed"
 
 

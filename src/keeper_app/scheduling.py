@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from typing import Iterable, Optional
+from typing import Iterable, Mapping, Optional
 from zoneinfo import ZoneInfo
 
 
@@ -136,7 +136,7 @@ def latest_due_slot(now: datetime, values: Iterable[str]) -> Optional[datetime]:
 def catalog_refresh_due(
     now: datetime,
     refresh_times: Iterable[str],
-    loaded_at: Optional[str],
+    completed_at: Optional[str],
     last_attempt_at: Optional[datetime],
     retry_minutes: int = 10,
     timezone_name: str = "America/Bogota",
@@ -144,11 +144,29 @@ def catalog_refresh_due(
     due_slot = latest_due_slot(now, refresh_times)
     if due_slot is None:
         return False
-    loaded = (
-        timezone_datetime(loaded_at, timezone_name) if loaded_at else None
+    completed = (
+        timezone_datetime(completed_at, timezone_name) if completed_at else None
     )
-    if loaded is not None and loaded >= due_slot:
+    if completed is not None and completed >= due_slot:
         return False
     return last_attempt_at is None or (
         now - last_attempt_at >= timedelta(minutes=retry_minutes)
     )
+
+
+def catalog_slot_completion_at(refresh: Mapping[str, object]) -> Optional[str]:
+    """Return when the latest scheduled catalog slot was successfully attended.
+
+    A valid observation completes the slot even when the source has not published
+    a newer measurement. Only an unavailable source keeps the slot pending for a
+    retry; in that case the last successfully loaded snapshot remains the most
+    recent completion.
+    """
+
+    status = str(refresh.get("status") or "").strip().casefold()
+    if status and status != "unavailable":
+        checked_at = str(refresh.get("checked_at") or "").strip()
+        if checked_at:
+            return checked_at
+    loaded_at = str(refresh.get("loaded_at") or "").strip()
+    return loaded_at or None
