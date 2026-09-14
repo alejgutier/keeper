@@ -170,5 +170,9 @@ def render_keeper_splash(
 def create_splash() -> QSplashScreen:
     splash = QSplashScreen(QPixmap.fromImage(render_keeper_splash()))
     splash.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
+    # MainWindow is created while the splash is visible. Keeping the splash on
+    # top prevents Windows from placing the newly constructed maximized window
+    # over it before the hand-off performed by QSplashScreen.finish().
+    splash.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
     splash.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
     return splash

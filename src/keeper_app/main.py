@@ -5,12 +5,7 @@ import sys
 from PySide6.QtCore import QCoreApplication, QElapsedTimer, QLockFile, QTimer
 from PySide6.QtWidgets import QApplication, QMessageBox
 
-from .config import app_data_dir
-from .main_window import MainWindow
-from .runtime import KeeperRuntime
 from .splash import create_keeper_app_icon, create_splash
-from .theme import APP_STYLE
-from .windows_startup import configure_windows_startup
 
 
 WINDOW_TITLE = "Keeper · Gobierno de tablas Impala"
@@ -31,7 +26,7 @@ def _configure_windows_identity() -> None:
         pass
 
 
-def _set_native_window_title(window: MainWindow) -> None:
+def _set_native_window_title(window) -> None:
     """Keep the exact product title on Windows without a duplicated suffix."""
     window.setWindowTitle(WINDOW_TITLE)
     if sys.platform != "win32":
@@ -60,11 +55,7 @@ def main() -> int:
     # Matching the native window caption prevents Qt/Windows from composing
     # "<window title> - Keeper" while retaining Keeper as the process identity.
     app.setApplicationDisplayName(WINDOW_TITLE)
-    # Fusion plus an application-wide stylesheet keeps combo popups and
-    # QMessageBox/QInputDialog windows readable regardless of the Windows
-    # light/dark palette.  This must happen before any startup message box.
     app.setStyle("Fusion")
-    app.setStyleSheet(APP_STYLE)
     app.setQuitOnLastWindowClosed(False)
     app.setWindowIcon(create_keeper_app_icon())
     startup_clock = QElapsedTimer()
@@ -73,6 +64,23 @@ def main() -> int:
     if not start_minimized:
         splash = create_splash()
         splash.show()
+        splash.raise_()
+        app.processEvents()
+
+    # Keep heavyweight UI, persistence and ODBC modules out of the import path
+    # that precedes the splash. This is especially visible in a one-file build,
+    # where Python modules are loaded from the extracted application archive.
+    from .config import app_data_dir
+    from .main_window import MainWindow
+    from .runtime import KeeperRuntime
+    from .theme import APP_STYLE
+    from .windows_startup import configure_windows_startup
+
+    # Fusion plus an application-wide stylesheet keeps combo popups and
+    # QMessageBox/QInputDialog windows readable regardless of the Windows
+    # light/dark palette. It is applied after the splash but before any dialog.
+    app.setStyleSheet(APP_STYLE)
+    if splash is not None:
         app.processEvents()
 
     instance_lock = QLockFile(str(app_data_dir() / "keeper.lock"))
@@ -86,47 +94,58 @@ def main() -> int:
                 "Ya existe una instancia de Keeper ejecutándose, posiblemente en la bandeja.",
             )
         return 0 if start_minimized else 2
-    startup_warning = ""
     try:
-        runtime = KeeperRuntime()
-        if runtime.settings.start_with_windows:
-            try:
-                # Refresh the command in case Keeper.exe was upgraded or moved.
-                configure_windows_startup(True)
-            except (OSError, RuntimeError) as error:
-                startup_warning = str(error)
-        window = MainWindow(runtime)
+        # ODBC discovery can block for several seconds on managed Windows PCs.
+        # The window starts from its persisted profile and discovers DSNs on a
+        # worker immediately after the first paint.
+        runtime = KeeperRuntime(discover_dsns=False)
+        window = MainWindow(runtime, defer_startup=True)
     except Exception as error:
         if splash is not None:
             splash.close()
         QMessageBox.critical(None, "Keeper no pudo iniciar", str(error))
         return 1
-    if startup_warning:
-        window._append_terminal(
-            "WARNING",
-            "Inicio con Windows",
-            "No se pudo renovar el registro de inicio automático: {}".format(
-                startup_warning
-            ),
-        )
     hidden_in_tray = start_minimized and window.tray.isVisible()
-    if hidden_in_tray:
-        window.hide()
-    else:
-        window.showMaximized()
-    _set_native_window_title(window)
 
-    def finish_splash() -> None:
-        assert splash is not None
-        splash.finish(window)
+    def refresh_windows_startup() -> None:
+        if not runtime.settings.start_with_windows:
+            return
+        try:
+            # Refresh the command in case Keeper.exe was upgraded or moved.
+            configure_windows_startup(True)
+        except (OSError, RuntimeError) as error:
+            window._append_terminal(
+                "WARNING",
+                "Inicio con Windows",
+                "No se pudo renovar el registro de inicio automático: {}".format(
+                    error
+                ),
+            )
+
+    def reveal_window() -> None:
+        if hidden_in_tray:
+            window.hide()
+            if splash is not None:
+                splash.close()
+        else:
+            window.showMaximized()
+            _set_native_window_title(window)
+            if splash is not None:
+                splash.finish(window)
+            window.raise_()
+            window.activateWindow()
         _set_native_window_title(window)
-        window.raise_()
-        window.activateWindow()
+        # Let Windows paint the frame before local history, every catalog view,
+        # ODBC discovery and the scheduler start doing work.
+        QTimer.singleShot(75, window.complete_startup)
+        QTimer.singleShot(150, refresh_windows_startup)
 
     if splash is not None:
-        minimum_splash_ms = 1100
+        minimum_splash_ms = 650
         remaining = max(0, minimum_splash_ms - startup_clock.elapsed())
-        QTimer.singleShot(remaining, finish_splash)
+        QTimer.singleShot(remaining, reveal_window)
+    else:
+        QTimer.singleShot(0, reveal_window)
     return app.exec()
 
 

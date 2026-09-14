@@ -94,6 +94,7 @@ from .error_messages import (
     operation_failure_message,
     technical_summary,
 )
+from .impala import discover_impala_dsns
 from .reminders import ReminderEvaluator, classify_entry
 from .queueing import QueueItem
 from .runtime import BatchProgress, BatchResult, KeeperRuntime
@@ -563,7 +564,12 @@ class MainWindow(QMainWindow):
         "Auto",
     )
 
-    def __init__(self, runtime: KeeperRuntime) -> None:
+    def __init__(
+        self,
+        runtime: KeeperRuntime,
+        *,
+        defer_startup: bool = False,
+    ) -> None:
         super().__init__()
         self.runtime = runtime
         self.thread_pool = QThreadPool.globalInstance()
@@ -607,12 +613,23 @@ class MainWindow(QMainWindow):
         self._terminal_previous_window_state = Qt.WindowState.WindowNoState
         self._recovery_table_keys: set[tuple[str, str]] = set()
         self._history_detail_job_id = ""
+        self._startup_completed = False
+        self._terminal_history_loaded = False
+        self._scheduler_started = False
+        self._dsn_discovery_worker: Optional[FunctionWorker] = None
 
         self.setWindowTitle("Keeper · Gobierno de tablas Impala")
         self.resize(1440, 900)
         self.setMinimumSize(1080, 700)
-        self.setStyleSheet(APP_STYLE)
-        self.setWindowIcon(self._app_icon())
+        application = QApplication.instance()
+        if application is None or application.styleSheet() != APP_STYLE:
+            self.setStyleSheet(APP_STYLE)
+        application_icon = (
+            application.windowIcon() if application is not None else QIcon()
+        )
+        self.setWindowIcon(
+            application_icon if not application_icon.isNull() else self._app_icon()
+        )
         self._build_ui()
         self._elapsed_timer = QTimer(self)
         self._elapsed_timer.setInterval(1_000)
@@ -629,9 +646,12 @@ class MainWindow(QMainWindow):
         self._queue_observer_timer.timeout.connect(self._observe_durable_queue)
         self._queue_observer_timer.start()
         self._build_tray()
-        self._load_terminal_history()
         self._populate_dsns()
-        if not self.runtime.settings.impala_ready and len(self.runtime.impala_dsns) > 1:
+        if (
+            self.runtime.dsn_discovery_complete
+            and not self.runtime.settings.impala_ready
+            and len(self.runtime.impala_dsns) > 1
+        ):
             self._append_terminal(
                 "WARNING",
                 "ODBC",
@@ -641,9 +661,8 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(
                 "Seleccione el DSN de Impala que desea utilizar", 10_000
             )
-        self._populate_owners(self.runtime.pc_username)
-        self.refresh_views()
-        self._start_scheduler()
+        if not defer_startup:
+            self.complete_startup()
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -2336,6 +2355,110 @@ class MainWindow(QMainWindow):
     def _app_icon() -> QIcon:
         return create_keeper_app_icon()
 
+    def complete_startup(self) -> None:
+        """Finish non-critical initialization after the first window paint."""
+
+        if self._startup_completed:
+            return
+        self._startup_completed = True
+        if not self.runtime.dsn_discovery_complete:
+            self._start_background_dsn_discovery()
+        self._load_terminal_history()
+        self._populate_owners(self.runtime.pc_username)
+        self.refresh_views()
+        if self.runtime.dsn_discovery_complete:
+            self._start_scheduler()
+
+    def _start_background_dsn_discovery(self) -> None:
+        if self._dsn_discovery_worker is not None:
+            return
+        self.statusBar().showMessage("Detectando conexiones ODBC de Impala…")
+        worker = FunctionWorker(discover_impala_dsns)
+        worker.signals.result.connect(self._impala_dsns_discovered)
+        worker.signals.error.connect(self._impala_dsn_discovery_failed)
+        worker.signals.finished.connect(
+            lambda: self._finish_impala_dsn_discovery(worker)
+        )
+        self._dsn_discovery_worker = worker
+        self.thread_pool.start(worker)
+
+    def _impala_dsns_discovered(self, candidates: object) -> None:
+        previous_dsn = self.runtime.settings.impala.dsn.strip()
+        try:
+            self.runtime.complete_impala_dsn_discovery(candidates or ())
+        except (OSError, TypeError, ValueError) as error:
+            self._append_terminal(
+                "ERROR",
+                "ODBC",
+                "No fue posible publicar la detección de DSN: {}".format(error),
+            )
+            return
+        active_dsn = self.runtime.settings.impala.dsn.strip()
+        self._sync_dsn = active_dsn
+        self._populate_dsns()
+        if not active_dsn and len(self.runtime.impala_dsns) > 1:
+            message = (
+                "Se detectaron varios DSN de Impala. Seleccione explícitamente "
+                "uno en la barra lateral para continuar."
+            )
+            self._append_terminal("WARNING", "ODBC", message)
+            self.statusBar().showMessage(
+                "Seleccione el DSN de Impala que desea utilizar", 10_000
+            )
+        elif active_dsn:
+            detected = {
+                value.casefold() for value in self.runtime.impala_dsns
+            }
+            if active_dsn.casefold() in detected:
+                self._append_terminal(
+                    "INFO",
+                    "ODBC",
+                    "DSN activo detectado: {}".format(active_dsn),
+                )
+            elif detected:
+                self._append_terminal(
+                    "WARNING",
+                    "ODBC",
+                    "El DSN activo {} no aparece disponible; Keeper conservará "
+                    "su perfil sin reemplazarlo por otra conexión".format(active_dsn),
+                )
+            else:
+                self._append_terminal(
+                    "WARNING",
+                    "ODBC",
+                    "Windows no informó DSN de Impala; se conserva el perfil {} "
+                    "para permitir la validación directa".format(active_dsn),
+                )
+            if active_dsn.casefold() != previous_dsn.casefold():
+                self._populate_owners(self.runtime.pc_username)
+        else:
+            self._append_terminal(
+                "WARNING",
+                "ODBC",
+                "No se detectaron conexiones ODBC de Impala",
+            )
+        self.refresh_views()
+
+    def _impala_dsn_discovery_failed(self, trace: str) -> None:
+        try:
+            self.runtime.complete_impala_dsn_discovery(())
+        except (OSError, TypeError, ValueError):
+            self.runtime.dsn_discovery_complete = True
+        self._append_terminal(
+            "WARNING",
+            "ODBC",
+            "La detección de conexiones terminó con error: {}".format(
+                technical_summary(trace)
+            ),
+        )
+        self._populate_dsns()
+        self.refresh_views()
+
+    def _finish_impala_dsn_discovery(self, worker: FunctionWorker) -> None:
+        if self._dsn_discovery_worker is worker:
+            self._dsn_discovery_worker = None
+        self._start_scheduler()
+
     def refresh_views(self) -> None:
         self._refresh_mode_status()
         self._refresh_last_refresh()
@@ -2379,7 +2502,10 @@ class MainWindow(QMainWindow):
         else:
             self.dsn_combo.addItem("Sin DSN de Impala", "")
         self.dsn_combo.setEnabled(
-            bool(candidates) and not self._busy and not self._queue_workers
+            self.runtime.dsn_discovery_complete
+            and bool(candidates)
+            and not self._busy
+            and not self._queue_workers
         )
         self.dsn_combo.blockSignals(False)
 
@@ -5287,7 +5413,11 @@ class MainWindow(QMainWindow):
             self.refresh_button.setEnabled(
                 not self._busy
                 and not self._queue_workers
+                and self.runtime.dsn_discovery_complete
                 and self.runtime.settings.impala_ready
+                and self.runtime.dsn_is_available(
+                    self.runtime.settings.impala.dsn
+                )
             )
         if hasattr(self, "dsn_combo"):
             counts = self.operation_queue.counts()
@@ -5301,6 +5431,7 @@ class MainWindow(QMainWindow):
                     self.runtime.impala_dsns
                     or self.runtime.settings.impala.dsn.strip()
                 )
+                and self.runtime.dsn_discovery_complete
                 and not self._busy
                 and not self._queue_workers
                 and not active_jobs
@@ -6115,6 +6246,9 @@ class MainWindow(QMainWindow):
         )
 
     def _load_terminal_history(self) -> None:
+        if self._terminal_history_loaded:
+            return
+        self._terminal_history_loaded = True
         for log in self.runtime.journal.recent_logs(100):
             self._append_terminal(
                 log["level"],
@@ -6133,7 +6267,13 @@ class MainWindow(QMainWindow):
                     job_id=log["job_id"],
                     created_at=log["created_at"],
                 )
-        if self.runtime.settings.impala_ready:
+        if not self.runtime.dsn_discovery_complete:
+            self._append_terminal(
+                "INFO",
+                "ODBC",
+                "Detectando conexiones de Impala en segundo plano",
+            )
+        elif self.runtime.settings.impala_ready:
             self._append_terminal(
                 "INFO",
                 "Sistema",
@@ -6716,6 +6856,21 @@ class MainWindow(QMainWindow):
 
     def _refresh_mode_status(self) -> None:
         dsn = self.runtime.settings.impala.dsn.strip()
+        if not self.runtime.dsn_discovery_complete:
+            self.mode_label.setText("● DETECTANDO ODBC")
+            self.mode_label.setStyleSheet("color:#53DDF5; font-weight:800;")
+            self.mode_label.setToolTip(
+                "Keeper está detectando las conexiones de Impala en segundo plano"
+            )
+            return
+        if dsn and not self.runtime.dsn_is_available(dsn):
+            self.mode_label.setText("● IMPALA NO DISPONIBLE")
+            self.mode_label.setStyleSheet("color:#FF796F; font-weight:800;")
+            self.mode_label.setToolTip(
+                "El DSN activo {} no aparece entre las conexiones ODBC detectadas"
+                .format(dsn)
+            )
+            return
         state, refresh = self._catalog_source_state()
         if state == "no_dsn" or not self.runtime.settings.impala_ready:
             if not dsn and len(self.runtime.impala_dsns) > 1:
@@ -6766,6 +6921,12 @@ class MainWindow(QMainWindow):
     def _refresh_last_refresh(self) -> None:
         self._refresh_catalog_measurement_label()
         dsn = self.runtime.settings.impala.dsn.strip() or "sin configurar"
+        if not self.runtime.dsn_discovery_complete and dsn == "sin configurar":
+            self.last_refresh_label.setText("Detectando DSN de Impala…")
+            self.last_refresh_label.setToolTip(
+                "La detección ODBC continúa sin bloquear la apertura de Keeper"
+            )
+            return
         state, refresh = self._catalog_source_state()
         if state == "no_dsn":
             if len(self.runtime.impala_dsns) > 1:
@@ -6933,6 +7094,9 @@ class MainWindow(QMainWindow):
         self._dispatch_queue()
 
     def _start_scheduler(self) -> None:
+        if self._scheduler_started:
+            return
+        self._scheduler_started = True
         refresh = self.runtime.catalog.last_refresh(
             self._active_owner, self.runtime.settings.impala.dsn
         )
@@ -6960,7 +7124,12 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(1500, self._scheduled_tick)
 
     def _initial_impala_sync(self) -> None:
-        if self.runtime.settings.impala_ready and not self._busy:
+        active_dsn = self.runtime.settings.impala.dsn.strip()
+        if (
+            self.runtime.settings.impala_ready
+            and self.runtime.dsn_is_available(active_dsn)
+            and not self._busy
+        ):
             self.refresh_catalog(self._active_owner)
 
     def _scheduled_tick(self) -> None:

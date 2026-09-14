@@ -64,6 +64,8 @@ class KeeperRuntime:
         self,
         settings_store: Optional[SettingsStore] = None,
         database_path: Optional[Path] = None,
+        *,
+        discover_dsns: bool = True,
     ) -> None:
         self.settings_store = settings_store or SettingsStore()
         self.settings = self.settings_store.load()
@@ -82,38 +84,15 @@ class KeeperRuntime:
         if self.settings.impala.temporary_database != effective_temporary_database:
             self.settings.impala.temporary_database = effective_temporary_database
             settings_changed = True
-        self.impala_dsns = discover_impala_dsns()
-        configured_dsn = self.settings.impala.dsn.strip()
-        discovered_by_name = {
-            candidate.casefold(): candidate for candidate in self.impala_dsns
-        }
-        if configured_dsn:
-            # A configured environment is never replaced merely because this
-            # Windows account discovers a different System/User DSN set.
-            # Jobs for an unavailable DSN remain visibly blocked.
-            selected_dsn = discovered_by_name.get(
-                configured_dsn.casefold(), configured_dsn
-            )
-        else:
-            # First run also gets an explicit profile, so work is always bound
-            # to one connection even before the settings dialog is opened.
-            selected_dsn = choose_impala_dsn(self.impala_dsns)
-            if selected_dsn:
-                self.settings.profile_for_dsn(selected_dsn, create=True)
-                settings_changed = True
-        if selected_dsn:
-            profile = self.settings.profile_for_dsn(selected_dsn)
-            if profile is not None:
-                if profile.dsn != selected_dsn:
-                    profile.dsn = selected_dsn
-                    settings_changed = True
-                active = profile.impala_settings()
-                if self.settings.impala != active:
-                    self.settings.impala = active
-                    settings_changed = True
-        elif self.settings.impala.dsn:
-            self.settings.impala.dsn = ""
-            settings_changed = True
+        self.impala_dsns: tuple[str, ...] = ()
+        self.dsn_discovery_complete = False
+        discovered_dsns = discover_impala_dsns() if discover_dsns else ()
+        if discover_dsns:
+            self.dsn_discovery_complete = True
+        settings_changed = (
+            self._apply_discovered_impala_dsns(discovered_dsns)
+            or settings_changed
+        )
         if settings_changed:
             self.settings = self.settings_store.save_user_settings(self.settings)
         path = database_path or app_data_dir() / "keeper.db"
@@ -181,6 +160,64 @@ class KeeperRuntime:
             self.settings = self.settings_store.merge_automation_runtime(
                 self.settings
             )
+
+    def _apply_discovered_impala_dsns(
+        self,
+        candidates: Iterable[str],
+    ) -> bool:
+        """Reconcile detected connections without silently changing environments."""
+
+        normalized_by_name: Dict[str, str] = {}
+        for value in candidates:
+            try:
+                candidate = validate_impala_dsn(str(value))
+            except ValueError:
+                continue
+            normalized_by_name.setdefault(candidate.casefold(), candidate)
+        self.impala_dsns = tuple(
+            sorted(normalized_by_name.values(), key=str.casefold)
+        )
+        settings_changed = False
+        configured_dsn = self.settings.impala.dsn.strip()
+        discovered_by_name = {
+            candidate.casefold(): candidate for candidate in self.impala_dsns
+        }
+        if configured_dsn:
+            # A configured environment is never replaced merely because this
+            # Windows account discovers a different System/User DSN set.
+            # Jobs for an unavailable DSN remain visibly blocked.
+            selected_dsn = discovered_by_name.get(
+                configured_dsn.casefold(), configured_dsn
+            )
+        else:
+            # First run also gets an explicit profile, so work is always bound
+            # to one connection even before the settings dialog is opened.
+            selected_dsn = choose_impala_dsn(self.impala_dsns)
+            if selected_dsn:
+                self.settings.profile_for_dsn(selected_dsn, create=True)
+                settings_changed = True
+        if selected_dsn:
+            profile = self.settings.profile_for_dsn(selected_dsn)
+            if profile is not None:
+                if profile.dsn != selected_dsn:
+                    profile.dsn = selected_dsn
+                    settings_changed = True
+                active = profile.impala_settings()
+                if self.settings.impala != active:
+                    self.settings.impala = active
+                    settings_changed = True
+        elif self.settings.impala.dsn:
+            self.settings.impala.dsn = ""
+            settings_changed = True
+        return settings_changed
+
+    def complete_impala_dsn_discovery(self, candidates: Iterable[str]) -> None:
+        """Publish background ODBC discovery atomically on the UI thread."""
+
+        settings_changed = self._apply_discovered_impala_dsns(candidates)
+        self.dsn_discovery_complete = True
+        if settings_changed:
+            self.settings = self.settings_store.save_user_settings(self.settings)
 
     def update_settings(
         self,
@@ -672,6 +709,8 @@ class KeeperRuntime:
         return replace(profile.impala_settings(), enabled=True, dsn=exact_name)
 
     def dsn_is_available(self, source_dsn: str) -> bool:
+        if not self.dsn_discovery_complete:
+            return False
         try:
             self.impala_settings_for_dsn(source_dsn)
         except (RuntimeError, ValueError):
