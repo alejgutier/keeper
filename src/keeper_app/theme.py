@@ -478,6 +478,7 @@ QPushButton[conflict="true"] {
     border-color: #6844A8;
 }
 QPushButton[conflict="true"]:hover { background: #4A3078; }
+#AutomaticPolicyButton,
 #PendingPill {
     background: #FFF0C9;
     color: #785300;
@@ -488,9 +489,19 @@ QPushButton[conflict="true"]:hover { background: #4A3078; }
     padding: 0 10px;
     font-weight: 700;
 }
+#AutomaticPolicyButton:hover,
 #PendingPill:hover {
     background: #FFE7A8;
     border-color: #D8B557;
+}
+#AutomaticPolicyButton[policyActive="false"] {
+    background: #F9FBFB;
+    color: #596C77;
+    border-color: #C9D5DA;
+}
+#AutomaticPolicyButton[policyActive="false"]:hover {
+    background: #FFFFFF;
+    border-color: #8EA4AE;
 }
 #PendingPill[hasConflicts="true"] {
     background: #F0E7FF;

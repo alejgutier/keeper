@@ -88,7 +88,9 @@ from .dialogs import (
     reminder_rule_status,
 )
 from .error_messages import (
+    FailureKind,
     catalog_failure_message,
+    classify_impala_failure,
     operation_failure_message,
     technical_summary,
 )
@@ -595,6 +597,7 @@ class MainWindow(QMainWindow):
         self._sync_owner = self._active_owner
         self._sync_dsn = self.runtime.settings.impala.dsn.strip()
         self._sync_is_manual = False
+        self._sync_notify_failure = True
         self._sync_updates_active_view = True
         self._automatic_sync_attempts: Dict[tuple[str, str], datetime] = {}
         self._catalog_sync_in_progress = False
@@ -998,10 +1001,11 @@ class MainWindow(QMainWindow):
         self.search.textChanged.connect(self._catalog_search_changed)
         controls.addWidget(self.search, 1)
         controls.addStretch(1)
-        self.automatic_policy_button = QPushButton("☆  AUTO · 0")
+        self.automatic_policy_button = QPushButton("☆  Auto · 0")
         self.automatic_policy_button.setObjectName("AutomaticPolicyButton")
         self.automatic_policy_button.setFixedHeight(28)
         self.automatic_policy_button.setMinimumWidth(112)
+        self.automatic_policy_button.setProperty("policyActive", False)
         self.automatic_policy_button.setSizePolicy(
             QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed
         )
@@ -1016,6 +1020,7 @@ class MainWindow(QMainWindow):
         self.pending_label = QPushButton("")
         self.pending_label.setObjectName("PendingPill")
         self.pending_label.setFixedHeight(28)
+        self.pending_label.setMinimumWidth(112)
         self.pending_label.setCursor(Qt.CursorShape.PointingHandCursor)
         self.pending_label.setToolTip(
             "Ver los cambios locales pendientes y resolver sus conflictos"
@@ -2418,7 +2423,14 @@ class MainWindow(QMainWindow):
                 self._active_owner,
             )
         )
-        self.refresh_catalog(self._active_owner, manual=True)
+        # Selecting context is intentionally non-modal. A failed automatic
+        # validation remains visible in the empty state, status bar and
+        # terminal; only an explicit press on Sincronizar opens an error dialog.
+        self.refresh_catalog(
+            self._active_owner,
+            manual=False,
+            notify_failure=False,
+        )
 
     def _refresh_temporary_database_input(self) -> None:
         if not hasattr(self, "temporary_database_input"):
@@ -2783,23 +2795,27 @@ class MainWindow(QMainWindow):
         )
         if effective_policy.enabled:
             self.automatic_policy_button.setText(
-                "★  AUTO · {}".format(count)
+                "★  Auto · {}".format(count)
             )
-            self.automatic_policy_button.setStyleSheet(
-                "color:#6B4700; background:#FFF2BF; border:1px solid #D9A514; "
-                "border-radius:7px; padding:3px 10px; font-weight:800;"
-            )
+            active = True
             state = "activa"
         else:
             self.automatic_policy_button.setText(
-                "☆  AUTO · {}".format(count)
+                "☆  Auto · {}".format(count)
             )
-            self.automatic_policy_button.setStyleSheet("")
+            active = False
             state = (
                 "pausada para este DSN"
                 if policy.enabled
                 else "pausada globalmente"
             )
+        self.automatic_policy_button.setProperty("policyActive", active)
+        self.automatic_policy_button.style().unpolish(
+            self.automatic_policy_button
+        )
+        self.automatic_policy_button.style().polish(
+            self.automatic_policy_button
+        )
         self.automatic_policy_button.setToolTip(
             "Política {} · umbral del DSN: {} días · {} candidata(s) · {}"
             .format(
@@ -5448,6 +5464,7 @@ class MainWindow(QMainWindow):
         manual: bool = False,
         source_dsn: str = "",
         background: bool = False,
+        notify_failure: bool = True,
     ) -> None:
         if self._busy:
             return
@@ -5465,6 +5482,7 @@ class MainWindow(QMainWindow):
         self._sync_owner = selected_owner
         self._sync_dsn = selected_dsn
         self._sync_is_manual = manual
+        self._sync_notify_failure = notify_failure
         self._sync_updates_active_view = not background
         selected_profile = self.runtime.settings.profile_for_dsn(selected_dsn)
         attempted_at = (
@@ -5573,6 +5591,7 @@ class MainWindow(QMainWindow):
             self._active_owner = self._sync_owner
             self._populate_owners(self._active_owner)
         self._sync_is_manual = False
+        self._sync_notify_failure = True
         self.refresh_views()
         # Automation and threshold reminders react to the fresh snapshot
         # immediately instead of waiting for the next scheduler tick.
@@ -5613,10 +5632,12 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(
             "{} · {}".format(failure.title, local_status), 10000
         )
+        notify_failure = self._sync_notify_failure
         if self._sync_is_manual:
             QMessageBox.warning(self, failure.title, failure.message)
         self._sync_is_manual = False
-        if self.tray.isVisible():
+        self._sync_notify_failure = True
+        if notify_failure and self.tray.isVisible():
             self.tray.showMessage(
                 "Keeper · {}".format(failure.title),
                 (
@@ -6647,7 +6668,7 @@ class MainWindow(QMainWindow):
 
     def _refresh_mode_status(self) -> None:
         dsn = self.runtime.settings.impala.dsn.strip()
-        state, _ = self._catalog_source_state()
+        state, refresh = self._catalog_source_state()
         if state == "no_dsn" or not self.runtime.settings.impala_ready:
             if not dsn and len(self.runtime.impala_dsns) > 1:
                 self.mode_label.setText("● SELECCIONE UN DSN")
@@ -6662,9 +6683,22 @@ class MainWindow(QMainWindow):
                 self.mode_label.setToolTip("No se detectó un DSN ODBC de Impala")
             return
         if state == "failed":
-            self.mode_label.setText("● IMPALA NO DISPONIBLE")
+            failure_kind = classify_impala_failure(
+                str(refresh.get("last_error") or "")
+            )
+            source_failure = failure_kind is FailureKind.SOURCE
+            self.mode_label.setText(
+                "● CATÁLOGO NO VÁLIDO"
+                if source_failure
+                else "● IMPALA NO DISPONIBLE"
+            )
             self.mode_label.setStyleSheet("color:#FFBE55; font-weight:800;")
-            tooltip = "El DSN {} no conectó o no pudo completar la consulta".format(dsn)
+            tooltip = (
+                "El DSN {} respondió, pero su catálogo central no pasó la validación"
+                .format(dsn)
+                if source_failure
+                else "El DSN {} no conectó o no pudo completar la consulta".format(dsn)
+            )
         elif state == "syncing":
             self.mode_label.setText("● SINCRONIZANDO IMPALA")
             self.mode_label.setStyleSheet("color:#53DDF5; font-weight:800;")

@@ -109,6 +109,9 @@ def classify_impala_failure(raw_error: str) -> FailureKind:
             "analysisexception",
             "invalid column",
             "unknown column",
+            "fecha de medición",
+            "fecha de medicion",
+            "snapshot no tiene una fecha",
         )
     ):
         return FailureKind.SOURCE
