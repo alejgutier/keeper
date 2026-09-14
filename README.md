@@ -56,11 +56,11 @@ contener una tabla con el mismo nombre sin reemplazarse entre sí. Si Impala no 
 conserva el ultimo snapshot local valido de esa conexión, pero no ejecuta mantenimiento hasta
 recuperar exactamente ese DSN.
 
-Cada DSN limita la consulta al año y mes actuales y elige la última partición diaria que ya tenga
-una fecha de medición válida. Una partición todavía incompleta no oculta así la carga utilizable
-anterior del mismo período. El cambio de contexto valida en segundo plano y comunica un eventual
-fallo dentro de la pantalla y la terminal, sin interrumpir con cuadros de diálogo o avisos de
-bandeja.
+Cada DSN limita la búsqueda al año actual y resuelve el último mes y día cuya partición ya tenga
+una fecha de medición válida. La consulta de detalle se une exclusivamente a esa partición: no trae
+filas de todos los meses y una carga diaria todavía incompleta no oculta la última carga utilizable
+del año. El cambio de contexto valida en segundo plano y comunica un eventual fallo dentro de la
+pantalla y la terminal, sin interrumpir con cuadros de diálogo o avisos de bandeja.
 
 ## Ejecución desde la aplicación
 
