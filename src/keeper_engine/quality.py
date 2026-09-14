@@ -5,7 +5,7 @@ from typing import Any
 
 from .errors import QualityCheckError
 from .executor import QueryExecutor
-from .identifiers import sql_literal
+from .identifiers import sql_typed_literal
 from .metadata import ImpalaMetadataReader
 from .models import PartitionSpec, QualifiedTable, QualityLevel, TableMetadata
 
@@ -254,7 +254,10 @@ class DataQualityInspector:
             predicates.append(
                 "{} IS NULL".format(column.sql)
                 if value is None
-                else "{}={}".format(column.sql, sql_literal(value))
+                else "{}={}".format(
+                    column.sql,
+                    sql_typed_literal(value, column.data_type),
+                )
             )
         return " AND ".join(predicates)
 

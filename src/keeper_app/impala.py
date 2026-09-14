@@ -224,6 +224,8 @@ WITH latest_ingestion AS (
         ingestion_month,
         ingestion_day
     FROM {table}
+    WHERE ingestion_year = year(now())
+      AND ingestion_month = month(now())
     GROUP BY
         ingestion_year,
         ingestion_month,
@@ -250,6 +252,8 @@ latest_partition AS (
         ON t.ingestion_year = i.ingestion_year
        AND t.ingestion_month = i.ingestion_month
        AND t.ingestion_day = i.ingestion_day
+    WHERE t.ingestion_year = year(now())
+      AND t.ingestion_month = month(now())
 ),
 latest_measurement AS (
     SELECT

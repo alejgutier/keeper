@@ -55,27 +55,6 @@ class LocalCatalogStore:
         with self._connect() as connection:
             connection.executescript(
                 """
-                CREATE TABLE IF NOT EXISTS catalog_snapshot (
-                    table_name TEXT PRIMARY KEY,
-                    owner TEXT NOT NULL,
-                    age_days INTEGER NOT NULL,
-                    size_gb REAL NOT NULL,
-                    file_format TEXT NOT NULL,
-                    is_partitioned INTEGER NOT NULL,
-                    stats_state TEXT NOT NULL,
-                    measured_at TEXT NOT NULL,
-                    payload_json TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS catalog_overlay (
-                    table_name TEXT PRIMARY KEY,
-                    operation TEXT NOT NULL,
-                    applied_at TEXT NOT NULL,
-                    base_measured_at TEXT,
-                    changes_json TEXT NOT NULL,
-                    state TEXT NOT NULL
-                );
-
                 CREATE TABLE IF NOT EXISTS catalog_refresh (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
                     measured_at TEXT NOT NULL,
@@ -86,9 +65,169 @@ class LocalCatalogStore:
                     snapshot_hash TEXT,
                     last_error TEXT
                 );
+                """
+            )
+            refresh_columns = {
+                row[1]
+                for row in connection.execute("PRAGMA table_info(catalog_refresh)")
+            }
+            for column, definition in {
+                "checked_at": "TEXT",
+                "status": "TEXT NOT NULL DEFAULT 'initialized'",
+                "row_count": "INTEGER NOT NULL DEFAULT 0",
+                "snapshot_hash": "TEXT",
+                "last_error": "TEXT",
+            }.items():
+                if column not in refresh_columns:
+                    connection.execute(
+                        "ALTER TABLE catalog_refresh ADD COLUMN {} {}".format(
+                            column, definition
+                        )
+                    )
 
+            snapshot_exists = self._table_exists(connection, "catalog_snapshot")
+            if snapshot_exists:
+                # Normalize every legacy generation before the one-time rebuild.
+                overlay_columns = {
+                    row[1]
+                    for row in connection.execute("PRAGMA table_info(catalog_overlay)")
+                }
+                if "base_measured_at" not in overlay_columns:
+                    connection.execute(
+                        "ALTER TABLE catalog_overlay ADD COLUMN base_measured_at TEXT"
+                    )
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS catalog_user_refresh (
+                        owner TEXT PRIMARY KEY COLLATE NOCASE,
+                        measured_at TEXT NOT NULL,
+                        loaded_at TEXT NOT NULL,
+                        checked_at TEXT,
+                        snapshot_dsn TEXT NOT NULL DEFAULT '',
+                        checked_dsn TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL DEFAULT 'initialized',
+                        row_count INTEGER NOT NULL DEFAULT 0,
+                        snapshot_hash TEXT,
+                        last_error TEXT
+                    )
+                    """
+                )
+                user_refresh_columns = {
+                    row[1]
+                    for row in connection.execute(
+                        "PRAGMA table_info(catalog_user_refresh)"
+                    )
+                }
+                for column, definition in {
+                    "checked_at": "TEXT",
+                    "snapshot_dsn": "TEXT NOT NULL DEFAULT ''",
+                    "checked_dsn": "TEXT NOT NULL DEFAULT ''",
+                    "status": "TEXT NOT NULL DEFAULT 'initialized'",
+                    "row_count": "INTEGER NOT NULL DEFAULT 0",
+                    "snapshot_hash": "TEXT",
+                    "last_error": "TEXT",
+                }.items():
+                    if column not in user_refresh_columns:
+                        connection.execute(
+                            "ALTER TABLE catalog_user_refresh ADD COLUMN {} {}".format(
+                                column, definition
+                            )
+                        )
+                connection.execute(
+                    """
+                    INSERT OR IGNORE INTO catalog_user_refresh(
+                        owner, measured_at, loaded_at, checked_at,
+                        snapshot_dsn, checked_dsn, status,
+                        row_count, snapshot_hash, last_error
+                    )
+                    SELECT s.owner, r.measured_at, r.loaded_at, r.checked_at,
+                           '', '', r.status, COUNT(*), NULL, r.last_error
+                    FROM catalog_snapshot s
+                    CROSS JOIN catalog_refresh r
+                    WHERE r.id=1
+                    GROUP BY s.owner, r.measured_at, r.loaded_at, r.checked_at,
+                             r.status, r.last_error
+                    """
+                )
+                if not self._multidsn_schema_ready(connection):
+                    self._migrate_multidsn_schema(connection)
+
+            self._create_multidsn_schema(connection)
+            connection.execute(
+                """
+                UPDATE catalog_overlay
+                SET base_measured_at=(SELECT measured_at FROM catalog_refresh WHERE id=1)
+                WHERE base_measured_at IS NULL
+                """
+            )
+
+    @staticmethod
+    def _table_exists(connection: sqlite3.Connection, table_name: str) -> bool:
+        return bool(
+            connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (table_name,),
+            ).fetchone()
+        )
+
+    @staticmethod
+    def _primary_key_columns(
+        connection: sqlite3.Connection, table_name: str
+    ) -> tuple[str, ...]:
+        rows = connection.execute("PRAGMA table_info({})".format(table_name)).fetchall()
+        return tuple(
+            row[1]
+            for row in sorted((row for row in rows if int(row[5] or 0)), key=lambda row: row[5])
+        )
+
+    def _multidsn_schema_ready(self, connection: sqlite3.Connection) -> bool:
+        return (
+            self._primary_key_columns(connection, "catalog_snapshot")
+            == ("source_dsn", "table_name")
+            and self._primary_key_columns(connection, "catalog_overlay")
+            == ("source_dsn", "table_name")
+            and self._primary_key_columns(connection, "catalog_user_refresh")
+            == ("source_dsn", "owner")
+        )
+
+    @staticmethod
+    def _create_multidsn_schema(connection: sqlite3.Connection) -> None:
+        connection.execute(
+            """
+                CREATE TABLE IF NOT EXISTS catalog_snapshot (
+                    source_dsn TEXT NOT NULL COLLATE NOCASE,
+                    table_name TEXT NOT NULL COLLATE NOCASE,
+                    owner TEXT NOT NULL,
+                    age_days INTEGER NOT NULL,
+                    size_gb REAL NOT NULL,
+                    file_format TEXT NOT NULL,
+                    is_partitioned INTEGER NOT NULL,
+                    stats_state TEXT NOT NULL,
+                    measured_at TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    PRIMARY KEY (source_dsn, table_name)
+                )
+            """
+        )
+        connection.execute(
+            """
+                CREATE TABLE IF NOT EXISTS catalog_overlay (
+                    source_dsn TEXT NOT NULL COLLATE NOCASE,
+                    table_name TEXT NOT NULL COLLATE NOCASE,
+                    operation TEXT NOT NULL,
+                    applied_at TEXT NOT NULL,
+                    base_measured_at TEXT,
+                    changes_json TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    PRIMARY KEY (source_dsn, table_name)
+                )
+            """
+        )
+        connection.execute(
+            """
                 CREATE TABLE IF NOT EXISTS catalog_user_refresh (
-                    owner TEXT PRIMARY KEY COLLATE NOCASE,
+                    source_dsn TEXT NOT NULL COLLATE NOCASE,
+                    owner TEXT NOT NULL COLLATE NOCASE,
                     measured_at TEXT NOT NULL,
                     loaded_at TEXT NOT NULL,
                     checked_at TEXT,
@@ -97,79 +236,85 @@ class LocalCatalogStore:
                     status TEXT NOT NULL DEFAULT 'initialized',
                     row_count INTEGER NOT NULL DEFAULT 0,
                     snapshot_hash TEXT,
-                    last_error TEXT
-                );
-
+                    last_error TEXT,
+                    PRIMARY KEY (source_dsn, owner)
+                )
+            """
+        )
+        connection.execute(
+            """
                 CREATE INDEX IF NOT EXISTS idx_catalog_snapshot_owner
-                    ON catalog_snapshot(owner COLLATE NOCASE);
+                    ON catalog_snapshot(source_dsn, owner COLLATE NOCASE)
+            """
+        )
+        connection.execute(
+            """
                 CREATE INDEX IF NOT EXISTS idx_catalog_overlay_operation
-                    ON catalog_overlay(operation);
-                """
+                    ON catalog_overlay(source_dsn, operation)
+            """
+        )
+
+    def _migrate_multidsn_schema(self, connection: sqlite3.Connection) -> None:
+        """Upgrade the former global table-name keys without losing snapshots."""
+        connection.execute("DROP INDEX IF EXISTS idx_catalog_snapshot_owner")
+        connection.execute("DROP INDEX IF EXISTS idx_catalog_overlay_operation")
+        connection.execute(
+            "ALTER TABLE catalog_snapshot RENAME TO catalog_snapshot_legacy"
+        )
+        connection.execute(
+            "ALTER TABLE catalog_overlay RENAME TO catalog_overlay_legacy"
+        )
+        connection.execute(
+            "ALTER TABLE catalog_user_refresh RENAME TO catalog_user_refresh_legacy"
+        )
+        self._create_multidsn_schema(connection)
+        connection.execute(
+            """
+            INSERT INTO catalog_user_refresh(
+                source_dsn, owner, measured_at, loaded_at, checked_at,
+                snapshot_dsn, checked_dsn, status, row_count,
+                snapshot_hash, last_error
             )
-            overlay_columns = {
-                row[1]
-                for row in connection.execute("PRAGMA table_info(catalog_overlay)")
-            }
-            if "base_measured_at" not in overlay_columns:
-                connection.execute(
-                    "ALTER TABLE catalog_overlay ADD COLUMN base_measured_at TEXT"
-                )
-            refresh_columns = {
-                row[1]
-                for row in connection.execute("PRAGMA table_info(catalog_refresh)")
-            }
-            refresh_additions = {
-                "checked_at": "TEXT",
-                "status": "TEXT NOT NULL DEFAULT 'initialized'",
-                "row_count": "INTEGER NOT NULL DEFAULT 0",
-                "snapshot_hash": "TEXT",
-                "last_error": "TEXT",
-            }
-            for column, definition in refresh_additions.items():
-                if column not in refresh_columns:
-                    connection.execute(
-                        "ALTER TABLE catalog_refresh ADD COLUMN {} {}".format(
-                            column, definition
-                        )
-                    )
-            user_refresh_columns = {
-                row[1]
-                for row in connection.execute("PRAGMA table_info(catalog_user_refresh)")
-            }
-            user_refresh_additions = {
-                "snapshot_dsn": "TEXT NOT NULL DEFAULT ''",
-                "checked_dsn": "TEXT NOT NULL DEFAULT ''",
-            }
-            for column, definition in user_refresh_additions.items():
-                if column not in user_refresh_columns:
-                    connection.execute(
-                        "ALTER TABLE catalog_user_refresh ADD COLUMN {} {}".format(
-                            column, definition
-                        )
-                    )
-            connection.execute(
-                """
-                UPDATE catalog_overlay
-                SET base_measured_at=(SELECT measured_at FROM catalog_refresh WHERE id=1)
-                WHERE base_measured_at IS NULL
-                """
+            SELECT COALESCE(NULLIF(snapshot_dsn, ''), NULLIF(checked_dsn, ''), ''),
+                   owner, measured_at, loaded_at, checked_at,
+                   snapshot_dsn, checked_dsn, status, row_count,
+                   snapshot_hash, last_error
+            FROM catalog_user_refresh_legacy
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO catalog_snapshot(
+                source_dsn, table_name, owner, age_days, size_gb, file_format,
+                is_partitioned, stats_state, measured_at, payload_json
             )
-            connection.execute(
-                """
-                INSERT OR IGNORE INTO catalog_user_refresh(
-                    owner, measured_at, loaded_at, checked_at,
-                    snapshot_dsn, checked_dsn, status,
-                    row_count, snapshot_hash, last_error
-                )
-                SELECT s.owner, r.measured_at, r.loaded_at, r.checked_at,
-                       '', '', r.status, COUNT(*), NULL, r.last_error
-                FROM catalog_snapshot s
-                CROSS JOIN catalog_refresh r
-                WHERE r.id=1
-                GROUP BY s.owner, r.measured_at, r.loaded_at, r.checked_at,
-                         r.status, r.last_error
-                """
+            SELECT COALESCE((
+                       SELECT r.source_dsn FROM catalog_user_refresh r
+                       WHERE r.owner=s.owner COLLATE NOCASE LIMIT 1
+                   ), ''),
+                   s.table_name, s.owner, s.age_days, s.size_gb, s.file_format,
+                   s.is_partitioned, s.stats_state, s.measured_at, s.payload_json
+            FROM catalog_snapshot_legacy s
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO catalog_overlay(
+                source_dsn, table_name, operation, applied_at,
+                base_measured_at, changes_json, state
             )
+            SELECT COALESCE((
+                       SELECT s.source_dsn FROM catalog_snapshot s
+                       WHERE s.table_name=o.table_name COLLATE NOCASE LIMIT 1
+                   ), ''),
+                   o.table_name, o.operation, o.applied_at,
+                   o.base_measured_at, o.changes_json, o.state
+            FROM catalog_overlay_legacy o
+            """
+        )
+        connection.execute("DROP TABLE catalog_snapshot_legacy")
+        connection.execute("DROP TABLE catalog_overlay_legacy")
+        connection.execute("DROP TABLE catalog_user_refresh_legacy")
 
     def replace_snapshot(
         self,
@@ -223,7 +368,7 @@ class LocalCatalogStore:
             raise ValueError(
                 "El snapshot mezcla más de una carga central; no se reemplazó la copia local"
             )
-        if not rows and self.count(scope_owner) > 0 and not allow_empty:
+        if not rows and self.count(scope_owner, scope_dsn) > 0 and not allow_empty:
             raise ValueError(
                 "La carga central llegó vacía; se conservó el último snapshot válido"
             )
@@ -235,9 +380,10 @@ class LocalCatalogStore:
                 """
                 SELECT measured_at, snapshot_hash, snapshot_dsn
                 FROM catalog_user_refresh
-                WHERE owner=? COLLATE NOCASE
+                WHERE source_dsn=? COLLATE NOCASE
+                  AND owner=? COLLATE NOCASE
                 """,
-                (scope_owner,),
+                (scope_dsn, scope_owner),
             ).fetchone()
             same_source = bool(
                 previous
@@ -252,9 +398,10 @@ class LocalCatalogStore:
                         UPDATE catalog_user_refresh
                         SET checked_at=?, checked_dsn=?,
                             status='rejected_stale', last_error=NULL
-                        WHERE owner=? COLLATE NOCASE
+                        WHERE source_dsn=? COLLATE NOCASE
+                          AND owner=? COLLATE NOCASE
                         """,
-                        (checked_at, scope_dsn, scope_owner),
+                        (checked_at, scope_dsn, scope_dsn, scope_owner),
                     )
                     return "rejected_stale"
                 if previous_time == snapshot_time:
@@ -269,9 +416,10 @@ class LocalCatalogStore:
                             UPDATE catalog_user_refresh
                             SET checked_at=?, checked_dsn=?,
                                 status='rejected_mutation', last_error=NULL
-                            WHERE owner=? COLLATE NOCASE
+                            WHERE source_dsn=? COLLATE NOCASE
+                              AND owner=? COLLATE NOCASE
                             """,
-                            (checked_at, scope_dsn, scope_owner),
+                            (checked_at, scope_dsn, scope_dsn, scope_owner),
                         )
                         return "rejected_mutation"
                     if previous_hash == snapshot_hash:
@@ -280,29 +428,39 @@ class LocalCatalogStore:
                             UPDATE catalog_user_refresh
                             SET checked_at=?, checked_dsn=?, status='unchanged',
                                 snapshot_hash=COALESCE(snapshot_hash, ?), last_error=NULL
-                            WHERE owner=? COLLATE NOCASE
+                            WHERE source_dsn=? COLLATE NOCASE
+                              AND owner=? COLLATE NOCASE
                             """,
-                            (checked_at, scope_dsn, snapshot_hash, scope_owner),
+                            (
+                                checked_at,
+                                scope_dsn,
+                                snapshot_hash,
+                                scope_dsn,
+                                scope_owner,
+                            ),
                         )
                         return "unchanged"
             connection.execute(
-                "DELETE FROM catalog_snapshot WHERE owner=? COLLATE NOCASE",
-                (scope_owner,),
+                "DELETE FROM catalog_snapshot "
+                "WHERE source_dsn=? COLLATE NOCASE AND owner=? COLLATE NOCASE",
+                (scope_dsn, scope_owner),
             )
             if rows:
                 connection.executemany(
-                    "DELETE FROM catalog_snapshot WHERE table_name=? COLLATE NOCASE",
-                    [(entry.table_name,) for entry in rows],
+                    "DELETE FROM catalog_snapshot "
+                    "WHERE source_dsn=? COLLATE NOCASE AND table_name=? COLLATE NOCASE",
+                    [(scope_dsn, entry.table_name) for entry in rows],
                 )
             connection.executemany(
                 """
                 INSERT INTO catalog_snapshot(
-                    table_name, owner, age_days, size_gb, file_format, is_partitioned,
+                    source_dsn, table_name, owner, age_days, size_gb, file_format, is_partitioned,
                     stats_state, measured_at, payload_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     (
+                        scope_dsn,
                         entry.table_name,
                         entry.owner,
                         entry.age_days,
@@ -319,10 +477,10 @@ class LocalCatalogStore:
             connection.execute(
                 """
                 INSERT INTO catalog_user_refresh(
-                    owner, measured_at, loaded_at, checked_at,
+                    source_dsn, owner, measured_at, loaded_at, checked_at,
                     snapshot_dsn, checked_dsn, status, row_count, snapshot_hash, last_error
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
-                ON CONFLICT(owner) DO UPDATE SET
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                ON CONFLICT(source_dsn, owner) DO UPDATE SET
                     measured_at=excluded.measured_at,
                     loaded_at=excluded.loaded_at,
                     checked_at=excluded.checked_at,
@@ -334,6 +492,7 @@ class LocalCatalogStore:
                     last_error=NULL
                 """,
                 (
+                    scope_dsn,
                     scope_owner,
                     measured_at,
                     checked_at,
@@ -345,7 +504,9 @@ class LocalCatalogStore:
                     snapshot_hash,
                 ),
             )
-            self._reconcile_overlays(connection, measured_at, scope_owner)
+            self._reconcile_overlays(
+                connection, measured_at, scope_owner, scope_dsn
+            )
         if not rows:
             return "empty"
         return "advanced" if previous else "initialized"
@@ -363,28 +524,36 @@ class LocalCatalogStore:
         checked_at = _now()
         with self._connect() as connection:
             previous = connection.execute(
-                "SELECT owner FROM catalog_user_refresh WHERE owner=? COLLATE NOCASE",
-                (owner,),
+                "SELECT owner FROM catalog_user_refresh "
+                "WHERE source_dsn=? COLLATE NOCASE AND owner=? COLLATE NOCASE",
+                (checked_dsn, owner),
             ).fetchone()
             if previous:
                 connection.execute(
                     """
                     UPDATE catalog_user_refresh
                     SET checked_at=?, checked_dsn=?, status='unavailable', last_error=?
-                    WHERE owner=? COLLATE NOCASE
+                    WHERE source_dsn=? COLLATE NOCASE
+                      AND owner=? COLLATE NOCASE
                     """,
-                    (checked_at, checked_dsn, error[:4000], owner),
+                    (
+                        checked_at,
+                        checked_dsn,
+                        error[:4000],
+                        checked_dsn,
+                        owner,
+                    ),
                 )
                 return
             connection.execute(
                 """
                 INSERT INTO catalog_user_refresh(
-                    owner, measured_at, loaded_at, checked_at,
+                    source_dsn, owner, measured_at, loaded_at, checked_at,
                     snapshot_dsn, checked_dsn, status, row_count,
                     snapshot_hash, last_error
-                ) VALUES (?, '', '', ?, '', ?, 'unavailable', 0, NULL, ?)
+                ) VALUES (?, ?, '', '', ?, '', ?, 'unavailable', 0, NULL, ?)
                 """,
-                (owner, checked_at, checked_dsn, error[:4000]),
+                (checked_dsn, owner, checked_at, checked_dsn, error[:4000]),
             )
 
     @staticmethod
@@ -403,12 +572,16 @@ class LocalCatalogStore:
         connection: sqlite3.Connection,
         measured_at: str,
         owner: str,
+        source_dsn: str,
     ) -> None:
         """Confirm changes only after a central load newer than their base snapshot."""
         snapshot_time = _parse_timestamp(measured_at)
         if snapshot_time is None:
             return
-        overlays = connection.execute("SELECT * FROM catalog_overlay").fetchall()
+        overlays = connection.execute(
+            "SELECT * FROM catalog_overlay WHERE source_dsn=? COLLATE NOCASE",
+            (source_dsn,),
+        ).fetchall()
         comparable_fields = {
             "owner",
             "age_days",
@@ -435,31 +608,36 @@ class LocalCatalogStore:
             if base_time is None or snapshot_time <= base_time:
                 continue
             snapshot = connection.execute(
-                "SELECT * FROM catalog_snapshot WHERE table_name=?",
-                (overlay["table_name"],),
+                "SELECT * FROM catalog_snapshot "
+                "WHERE source_dsn=? COLLATE NOCASE AND table_name=? COLLATE NOCASE",
+                (source_dsn, overlay["table_name"]),
             ).fetchone()
             if overlay["operation"] == "purge":
                 if snapshot is None:
                     connection.execute(
-                        "DELETE FROM catalog_overlay WHERE table_name=?",
-                        (overlay["table_name"],),
+                        "DELETE FROM catalog_overlay "
+                        "WHERE source_dsn=? COLLATE NOCASE AND table_name=? COLLATE NOCASE",
+                        (source_dsn, overlay["table_name"]),
                     )
                 else:
                     connection.execute(
-                        "UPDATE catalog_overlay SET state='conflict' WHERE table_name=?",
-                        (overlay["table_name"],),
+                        "UPDATE catalog_overlay SET state='conflict' "
+                        "WHERE source_dsn=? COLLATE NOCASE AND table_name=? COLLATE NOCASE",
+                        (source_dsn, overlay["table_name"]),
                     )
                 continue
             if overlay["operation"] == "change_owner" and snapshot is None:
                 connection.execute(
-                    "DELETE FROM catalog_overlay WHERE table_name=?",
-                    (overlay["table_name"],),
+                    "DELETE FROM catalog_overlay "
+                    "WHERE source_dsn=? COLLATE NOCASE AND table_name=? COLLATE NOCASE",
+                    (source_dsn, overlay["table_name"]),
                 )
                 continue
             if snapshot is None:
                 connection.execute(
-                    "UPDATE catalog_overlay SET state='conflict' WHERE table_name=?",
-                    (overlay["table_name"],),
+                    "UPDATE catalog_overlay SET state='conflict' "
+                    "WHERE source_dsn=? COLLATE NOCASE AND table_name=? COLLATE NOCASE",
+                    (source_dsn, overlay["table_name"]),
                 )
                 continue
             expected = {
@@ -475,13 +653,15 @@ class LocalCatalogStore:
                     pass
             if expected and all(snapshot[key] == value for key, value in expected.items()):
                 connection.execute(
-                    "DELETE FROM catalog_overlay WHERE table_name=?",
-                    (overlay["table_name"],),
+                    "DELETE FROM catalog_overlay "
+                    "WHERE source_dsn=? COLLATE NOCASE AND table_name=? COLLATE NOCASE",
+                    (source_dsn, overlay["table_name"]),
                 )
             elif expected:
                 connection.execute(
-                    "UPDATE catalog_overlay SET state='conflict' WHERE table_name=?",
-                    (overlay["table_name"],),
+                    "UPDATE catalog_overlay SET state='conflict' "
+                    "WHERE source_dsn=? COLLATE NOCASE AND table_name=? COLLATE NOCASE",
+                    (source_dsn, overlay["table_name"]),
                 )
 
     def record_local_change(
@@ -489,23 +669,32 @@ class LocalCatalogStore:
         table_name: str,
         operation: str,
         changes: Mapping[str, Any],
+        *,
+        source_dsn: str,
     ) -> None:
+        scope_dsn = source_dsn.strip()
+        if not scope_dsn:
+            raise ValueError("El cambio local debe indicar su DSN ODBC")
         applied_at = _now()
         with self._connect() as connection:
             snapshot = connection.execute(
-                "SELECT owner FROM catalog_snapshot WHERE table_name=?",
-                (table_name,),
+                "SELECT owner FROM catalog_snapshot "
+                "WHERE source_dsn=? COLLATE NOCASE AND table_name=? COLLATE NOCASE",
+                (scope_dsn, table_name),
             ).fetchone()
             scope_owner = snapshot["owner"] if snapshot else ""
             existing = connection.execute(
-                "SELECT * FROM catalog_overlay WHERE table_name=?", (table_name,)
+                "SELECT * FROM catalog_overlay "
+                "WHERE source_dsn=? COLLATE NOCASE AND table_name=? COLLATE NOCASE",
+                (scope_dsn, table_name),
             ).fetchone()
             current_refresh = connection.execute(
                 """
                 SELECT measured_at FROM catalog_user_refresh
-                WHERE owner=? COLLATE NOCASE
+                WHERE source_dsn=? COLLATE NOCASE
+                  AND owner=? COLLATE NOCASE
                 """,
-                (scope_owner,),
+                (scope_dsn, scope_owner),
             ).fetchone()
             incoming = dict(changes)
             if scope_owner:
@@ -524,10 +713,10 @@ class LocalCatalogStore:
             connection.execute(
                 """
                 INSERT INTO catalog_overlay(
-                    table_name, operation, applied_at, base_measured_at,
+                    source_dsn, table_name, operation, applied_at, base_measured_at,
                     changes_json, state
-                ) VALUES (?, ?, ?, ?, ?, 'pending_confirmation')
-                ON CONFLICT(table_name) DO UPDATE SET
+                ) VALUES (?, ?, ?, ?, ?, ?, 'pending_confirmation')
+                ON CONFLICT(source_dsn, table_name) DO UPDATE SET
                     operation=excluded.operation,
                     applied_at=excluded.applied_at,
                     base_measured_at=excluded.base_measured_at,
@@ -535,6 +724,7 @@ class LocalCatalogStore:
                     state=excluded.state
                 """,
                 (
+                    scope_dsn,
                     table_name,
                     operation,
                     applied_at,
@@ -543,25 +733,32 @@ class LocalCatalogStore:
                 ),
             )
 
-    def confirm_local_change(self, table_name: str) -> None:
+    def confirm_local_change(self, table_name: str, source_dsn: str) -> None:
         with self._connect() as connection:
-            connection.execute("DELETE FROM catalog_overlay WHERE table_name=?", (table_name,))
+            connection.execute(
+                "DELETE FROM catalog_overlay "
+                "WHERE source_dsn=? COLLATE NOCASE AND table_name=? COLLATE NOCASE",
+                (source_dsn.strip(), table_name),
+            )
 
-    def keep_local_change(self, table_name: str) -> None:
+    def keep_local_change(self, table_name: str, source_dsn: str) -> None:
         """Rebase a conflicting overlay onto the current central snapshot."""
+        scope_dsn = source_dsn.strip()
         with self._connect() as connection:
             overlay = connection.execute(
-                "SELECT changes_json FROM catalog_overlay WHERE table_name=?",
-                (table_name,),
+                "SELECT changes_json FROM catalog_overlay "
+                "WHERE source_dsn=? COLLATE NOCASE AND table_name=? COLLATE NOCASE",
+                (scope_dsn, table_name),
             ).fetchone()
             changes = json.loads(overlay["changes_json"]) if overlay else {}
             scope_owner = str(changes.get("_scope_owner") or "")
             refresh = connection.execute(
                 """
                 SELECT measured_at FROM catalog_user_refresh
-                WHERE owner=? COLLATE NOCASE
+                WHERE source_dsn=? COLLATE NOCASE
+                  AND owner=? COLLATE NOCASE
                 """,
-                (scope_owner,),
+                (scope_dsn, scope_owner),
             ).fetchone()
             if refresh is None:
                 raise ValueError("No existe un snapshot central para resolver el conflicto")
@@ -569,9 +766,10 @@ class LocalCatalogStore:
                 """
                 UPDATE catalog_overlay
                 SET state='pending_confirmation', base_measured_at=?
-                WHERE table_name=? AND state='conflict'
+                WHERE source_dsn=? COLLATE NOCASE
+                  AND table_name=? COLLATE NOCASE AND state='conflict'
                 """,
-                (refresh["measured_at"], table_name),
+                (refresh["measured_at"], scope_dsn, table_name),
             )
             if cursor.rowcount != 1:
                 raise ValueError("La tabla no tiene un conflicto local pendiente")
@@ -587,7 +785,7 @@ class LocalCatalogStore:
         expected_dsn = source_dsn.strip().casefold()
         if not expected_dsn:
             return False
-        refresh = self.last_refresh(owner)
+        refresh = self.last_refresh(owner, source_dsn)
         if not refresh:
             return False
         snapshot_dsn = str(refresh.get("snapshot_dsn") or "").strip().casefold()
@@ -609,17 +807,35 @@ class LocalCatalogStore:
         ):
             return []
         with self._connect() as connection:
-            rows = connection.execute(
-                """
-                SELECT s.*, o.operation, o.changes_json, o.state
-                       , o.applied_at
-                FROM catalog_snapshot s
-                LEFT JOIN catalog_overlay o ON o.table_name=s.table_name
-                WHERE s.owner=? COLLATE NOCASE OR o.operation='change_owner'
-                ORDER BY s.age_days DESC, s.size_gb DESC
-                """,
-                (owner,),
-            ).fetchall()
+            if source_dsn is None:
+                rows = connection.execute(
+                    """
+                    SELECT s.*, o.operation, o.changes_json, o.state,
+                           o.applied_at
+                    FROM catalog_snapshot s
+                    LEFT JOIN catalog_overlay o
+                      ON o.source_dsn=s.source_dsn
+                     AND o.table_name=s.table_name
+                    WHERE s.owner=? COLLATE NOCASE OR o.operation='change_owner'
+                    ORDER BY s.age_days DESC, s.size_gb DESC
+                    """,
+                    (owner,),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    """
+                    SELECT s.*, o.operation, o.changes_json, o.state,
+                           o.applied_at
+                    FROM catalog_snapshot s
+                    LEFT JOIN catalog_overlay o
+                      ON o.source_dsn=s.source_dsn
+                     AND o.table_name=s.table_name
+                    WHERE s.source_dsn=? COLLATE NOCASE
+                      AND (s.owner=? COLLATE NOCASE OR o.operation='change_owner')
+                    ORDER BY s.age_days DESC, s.size_gb DESC
+                    """,
+                    (source_dsn, owner),
+                ).fetchall()
 
         result: list[CatalogEntry] = []
         for row in rows:
@@ -671,8 +887,9 @@ class LocalCatalogStore:
                     SELECT DISTINCT s.owner
                     FROM catalog_snapshot s
                     INNER JOIN catalog_user_refresh r
-                        ON r.owner=s.owner COLLATE NOCASE
-                    WHERE lower(r.snapshot_dsn)=lower(?)
+                        ON r.source_dsn=s.source_dsn
+                       AND r.owner=s.owner COLLATE NOCASE
+                    WHERE lower(s.source_dsn)=lower(?)
                       AND NOT (
                           r.status='unavailable'
                           AND lower(r.checked_dsn)=lower(?)
@@ -681,9 +898,17 @@ class LocalCatalogStore:
                     """,
                     (source_dsn.strip(), source_dsn.strip()),
                 ).fetchall()
-            overlays = connection.execute(
-                "SELECT changes_json FROM catalog_overlay WHERE operation='change_owner'"
-            ).fetchall()
+            if source_dsn is None:
+                overlays = connection.execute(
+                    "SELECT source_dsn, changes_json FROM catalog_overlay "
+                    "WHERE operation='change_owner'"
+                ).fetchall()
+            else:
+                overlays = connection.execute(
+                    "SELECT source_dsn, changes_json FROM catalog_overlay "
+                    "WHERE operation='change_owner' AND source_dsn=? COLLATE NOCASE",
+                    (source_dsn.strip(),),
+                ).fetchall()
         owners = {row["owner"] for row in rows}
         for overlay in overlays:
             changes = json.loads(overlay["changes_json"])
@@ -713,8 +938,9 @@ class LocalCatalogStore:
                     """
                     SELECT COUNT(*) AS total FROM catalog_snapshot
                     WHERE owner=? COLLATE NOCASE
+                      AND (? IS NULL OR source_dsn=? COLLATE NOCASE)
                     """,
-                    (owner,),
+                    (owner, source_dsn, source_dsn),
                 ).fetchone()
             else:
                 if source_dsn is None:
@@ -727,8 +953,9 @@ class LocalCatalogStore:
                         SELECT COUNT(*) AS total
                         FROM catalog_snapshot s
                         INNER JOIN catalog_user_refresh r
-                            ON r.owner=s.owner COLLATE NOCASE
-                        WHERE lower(r.snapshot_dsn)=lower(?)
+                            ON r.source_dsn=s.source_dsn
+                           AND r.owner=s.owner COLLATE NOCASE
+                        WHERE lower(s.source_dsn)=lower(?)
                           AND NOT (
                               r.status='unavailable'
                               AND lower(r.checked_dsn)=lower(?)
@@ -738,22 +965,51 @@ class LocalCatalogStore:
                     ).fetchone()
         return int(row["total"])
 
-    def last_refresh(self, owner: Optional[str] = None) -> Optional[dict]:
+    def last_refresh(
+        self,
+        owner: Optional[str] = None,
+        source_dsn: Optional[str] = None,
+    ) -> Optional[dict]:
         with self._connect() as connection:
-            if owner:
+            if owner and source_dsn is not None:
                 row = connection.execute(
                     """
-                    SELECT measured_at, loaded_at, checked_at,
+                    SELECT source_dsn, measured_at, loaded_at, checked_at,
+                           snapshot_dsn, checked_dsn,
+                           status, row_count, last_error
+                    FROM catalog_user_refresh
+                    WHERE source_dsn=? COLLATE NOCASE
+                      AND owner=? COLLATE NOCASE
+                    """,
+                    (source_dsn.strip(), owner),
+                ).fetchone()
+            elif owner:
+                row = connection.execute(
+                    """
+                    SELECT source_dsn, measured_at, loaded_at, checked_at,
                            snapshot_dsn, checked_dsn,
                            status, row_count, last_error
                     FROM catalog_user_refresh WHERE owner=? COLLATE NOCASE
+                    ORDER BY checked_at DESC LIMIT 1
                     """,
                     (owner,),
+                ).fetchone()
+            elif source_dsn is not None:
+                row = connection.execute(
+                    """
+                    SELECT source_dsn, measured_at, loaded_at, checked_at,
+                           snapshot_dsn, checked_dsn,
+                           status, row_count, last_error
+                    FROM catalog_user_refresh
+                    WHERE source_dsn=? COLLATE NOCASE
+                    ORDER BY checked_at DESC LIMIT 1
+                    """,
+                    (source_dsn.strip(),),
                 ).fetchone()
             else:
                 row = connection.execute(
                     """
-                    SELECT measured_at, loaded_at, checked_at,
+                    SELECT source_dsn, measured_at, loaded_at, checked_at,
                            snapshot_dsn, checked_dsn,
                            status, row_count, last_error
                     FROM catalog_user_refresh ORDER BY checked_at DESC LIMIT 1
@@ -761,13 +1017,21 @@ class LocalCatalogStore:
                 ).fetchone()
         return dict(row) if row else None
 
-    def pending_changes(self) -> list[dict[str, Any]]:
+    def pending_changes(self, source_dsn: Optional[str] = None) -> list[dict[str, Any]]:
         with self._connect() as connection:
-            rows = connection.execute(
-                "SELECT * FROM catalog_overlay ORDER BY applied_at"
-            ).fetchall()
+            if source_dsn is None:
+                rows = connection.execute(
+                    "SELECT * FROM catalog_overlay ORDER BY applied_at"
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT * FROM catalog_overlay "
+                    "WHERE source_dsn=? COLLATE NOCASE ORDER BY applied_at",
+                    (source_dsn.strip(),),
+                ).fetchall()
         return [
             {
+                "source_dsn": row["source_dsn"],
                 "table_name": row["table_name"],
                 "operation": row["operation"],
                 "applied_at": row["applied_at"],

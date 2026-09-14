@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from typing import Iterable, Optional
+from zoneinfo import ZoneInfo
 
 
 # Bogotá no aplica horario de verano. Usar un offset explícito evita depender de la
@@ -46,10 +47,54 @@ def format_bogota_timestamp(
     return parsed.strftime("%Y-%m-%d %H:%M:%S")
 
 
+def format_timezone_timestamp(
+    value: str,
+    timezone_name: str,
+    *,
+    assume_utc_for_naive: bool = False,
+) -> str:
+    """Format one timestamp in the operational timezone of its DSN profile."""
+
+    if not value:
+        return ""
+    try:
+        parsed = timezone_datetime(
+            value,
+            timezone_name,
+            assume_utc_for_naive=assume_utc_for_naive,
+        )
+    except (TypeError, ValueError):
+        return value.replace("T", " ")[:19]
+    return parsed.strftime("%Y-%m-%d %H:%M:%S")
+
+
 def local_datetime(value: str) -> datetime:
     """Backward-compatible scheduler helper, explicitly based on Bogotá time."""
 
     return bogota_datetime(value)
+
+
+def timezone_for_name(name: str):
+    normalized = str(name or "America/Bogota").strip()
+    if normalized == "America/Bogota":
+        return BOGOTA_TIMEZONE
+    if normalized == "UTC":
+        return timezone.utc
+    return ZoneInfo(normalized)
+
+
+def timezone_datetime(
+    value: str,
+    timezone_name: str,
+    *,
+    assume_utc_for_naive: bool = False,
+) -> datetime:
+    parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        if not assume_utc_for_naive:
+            return parsed
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone_for_name(timezone_name)).replace(tzinfo=None)
 
 
 def latest_due_slot(now: datetime, values: Iterable[str]) -> Optional[datetime]:
@@ -76,11 +121,14 @@ def catalog_refresh_due(
     loaded_at: Optional[str],
     last_attempt_at: Optional[datetime],
     retry_minutes: int = 10,
+    timezone_name: str = "America/Bogota",
 ) -> bool:
     due_slot = latest_due_slot(now, refresh_times)
     if due_slot is None:
         return False
-    loaded = local_datetime(loaded_at) if loaded_at else None
+    loaded = (
+        timezone_datetime(loaded_at, timezone_name) if loaded_at else None
+    )
     if loaded is not None and loaded >= due_slot:
         return False
     return last_attempt_at is None or (

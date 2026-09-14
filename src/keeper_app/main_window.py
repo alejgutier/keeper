@@ -3,7 +3,10 @@ from __future__ import annotations
 import csv
 import html
 import json
-from datetime import datetime, timedelta
+import math
+import sqlite3
+from copy import deepcopy
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -66,8 +69,15 @@ from keeper_engine import (
 from keeper_engine.errors import InvalidIdentifierError
 
 from .build_info import APP_VERSION, PRODUCTION_DATE_DISPLAY
-from .config import DEFAULT_TEMPORARY_DATABASE
+from .automatic_recreation import (
+    AutomaticRecreationDecision,
+    automatic_maintenance_window,
+    automatic_recreation_decision,
+)
+from .config import AutomaticRecreationCandidate, DEFAULT_TEMPORARY_DATABASE
 from .dialogs import (
+    AutomaticRecreationCandidateDialog,
+    AutomaticRecreationPolicyDialog,
     OwnerDialog,
     PurgeDialog,
     RecreateDialog,
@@ -83,14 +93,17 @@ from .error_messages import (
     technical_summary,
 )
 from .reminders import ReminderEvaluator, classify_entry
-from .queueing import OperationQueue, QueueItem
+from .queueing import QueueItem
 from .runtime import BatchProgress, BatchResult, KeeperRuntime
 from .scheduling import (
     catalog_refresh_due,
     format_bogota_timestamp,
-    local_datetime,
+    format_timezone_timestamp,
+    timezone_datetime,
+    timezone_for_name,
 )
 from .theme import APP_STYLE, KeeperComboBox
+from .windows_startup import configure_windows_startup
 from .workers import FunctionWorker
 
 
@@ -125,6 +138,22 @@ def _navigation_icon(kind: str, size: int = 22) -> QIcon:
         path.cubicTo(16.0, 16.8, 6.0, 16.8, 2.5, 11.0)
         painter.drawPath(path)
         painter.drawEllipse(QRectF(8.2, 8.2, 5.6, 5.6))
+    elif kind == "automation":
+        star = QPainterPath()
+        for index in range(10):
+            angle = math.radians(-90.0 + index * 36.0)
+            radius = 8.0 if index % 2 == 0 else 3.5
+            point = QPointF(
+                11.0 + math.cos(angle) * radius,
+                11.0 + math.sin(angle) * radius,
+            )
+            if index == 0:
+                star.moveTo(point)
+            else:
+                star.lineTo(point)
+        star.closeSubpath()
+        painter.drawPath(star)
+        painter.drawEllipse(QRectF(9.2, 9.2, 3.6, 3.6))
     elif kind == "alerts":
         bell = QPainterPath(QPointF(6.2, 15.5))
         bell.lineTo(7.3, 13.6)
@@ -207,8 +236,41 @@ def _operation_icon(kind: str, color: str = "#173242", size: int = 20) -> QIcon:
     return QIcon(pixmap)
 
 
+def _automatic_star_icon(active: bool, size: int = 24) -> QIcon:
+    """Draw a stable gold/outline star without depending on emoji fonts."""
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    center = size / 2.0
+    outer_radius = size * 0.39
+    inner_radius = size * 0.18
+    path = QPainterPath()
+    for index in range(10):
+        angle = math.radians(-90.0 + index * 36.0)
+        radius = outer_radius if index % 2 == 0 else inner_radius
+        point = QPointF(
+            center + math.cos(angle) * radius,
+            center + math.sin(angle) * radius,
+        )
+        if index == 0:
+            path.moveTo(point)
+        else:
+            path.lineTo(point)
+    path.closeSubpath()
+    painter.setPen(QPen(QColor("#B57900" if active else "#84949C"), 1.6))
+    painter.setBrush(
+        QColor("#F3B61F") if active else Qt.BrushStyle.NoBrush
+    )
+    painter.drawPath(path)
+    painter.end()
+    return QIcon(pixmap)
+
+
 _SORT_ROLE = int(Qt.ItemDataRole.UserRole) + 1
 _TABLE_NAME_ROLE = int(Qt.ItemDataRole.UserRole) + 2
+_AUTOMATION_TARGET_ROLE = int(Qt.ItemDataRole.UserRole) + 3
+_AUTOMATION_DSN_ROLE = int(Qt.ItemDataRole.UserRole) + 4
 
 
 class SortableTableItem(QTableWidgetItem):
@@ -483,6 +545,7 @@ class ExecutionTimeline(QWidget):
 
 class MainWindow(QMainWindow):
     OTHER_USER = "__keeper_other_user__"
+    AUTOMATIC_COLUMN = 9
     TABLE_COLUMNS = (
         "",
         "Tabla",
@@ -493,6 +556,7 @@ class MainWindow(QMainWindow):
         "Stats",
         "Riesgo",
         "Estado",
+        "Auto",
     )
 
     def __init__(self, runtime: KeeperRuntime) -> None:
@@ -516,7 +580,7 @@ class MainWindow(QMainWindow):
         self._nav_buttons: List[QPushButton] = []
         self._sidebar_collapsed = False
         self._sidebar_expanded_widgets: List[QWidget] = []
-        self.operation_queue = OperationQueue()
+        self.operation_queue = self.runtime.operation_queue
         self._progress_batch_id = ""
         self._queue_workers: Dict[str, FunctionWorker] = {}
         self._queue_cancellations: Dict[str, CancellationToken] = {}
@@ -528,12 +592,15 @@ class MainWindow(QMainWindow):
         self._watch_table_names: List[str] = []
         self._active_owner = self.runtime.pc_username
         self._sync_owner = self._active_owner
+        self._sync_dsn = self.runtime.settings.impala.dsn.strip()
         self._sync_is_manual = False
+        self._sync_updates_active_view = True
+        self._automatic_sync_attempts: Dict[tuple[str, str], datetime] = {}
         self._catalog_sync_in_progress = False
         self._terminal_expanded = False
         self._terminal_splitter_sizes: List[int] = []
         self._terminal_previous_window_state = Qt.WindowState.WindowNoState
-        self._recovery_table_names: set[str] = set()
+        self._recovery_table_keys: set[tuple[str, str]] = set()
         self._history_detail_job_id = ""
 
         self.setWindowTitle("Keeper · Gobierno de tablas Impala")
@@ -546,6 +613,16 @@ class MainWindow(QMainWindow):
         self._elapsed_timer.setInterval(1_000)
         self._elapsed_timer.timeout.connect(self._update_elapsed_display)
         self._elapsed_timer.start()
+        self._queue_lease_timer = QTimer(self)
+        self._queue_lease_timer.setInterval(60_000)
+        self._queue_lease_timer.timeout.connect(
+            self.operation_queue.renew_owned_leases
+        )
+        self._queue_lease_timer.start()
+        self._queue_observer_timer = QTimer(self)
+        self._queue_observer_timer.setInterval(3_000)
+        self._queue_observer_timer.timeout.connect(self._observe_durable_queue)
+        self._queue_observer_timer.start()
         self._build_tray()
         self._load_terminal_history()
         self._populate_dsns()
@@ -580,6 +657,7 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self._build_activity_page())
         self.pages.addWidget(self._build_watch_page())
         self.pages.addWidget(self._build_alerts_page())
+        self.pages.addWidget(self._build_automation_page())
 
         self.main_splitter = QSplitter(Qt.Orientation.Vertical)
         self.main_splitter.setChildrenCollapsible(False)
@@ -612,8 +690,8 @@ class MainWindow(QMainWindow):
         panel.setObjectName("Sidebar")
         panel.setFixedWidth(208)
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(12, 15, 12, 11)
-        layout.setSpacing(6)
+        layout.setContentsMargins(12, 12, 12, 9)
+        layout.setSpacing(4)
         self._sidebar_layout = layout
         brand_row = QHBoxLayout()
         brand_row.setSpacing(5)
@@ -642,7 +720,7 @@ class MainWindow(QMainWindow):
         self.sidebar_toggle.clicked.connect(self._toggle_sidebar)
         brand_row.addWidget(self.sidebar_toggle)
         layout.addLayout(brand_row)
-        layout.addSpacing(13)
+        layout.addSpacing(9)
         self._sidebar_expanded_widgets.append(brand_text_host)
 
         section = QLabel("NAVEGACIÓN")
@@ -650,12 +728,13 @@ class MainWindow(QMainWindow):
         layout.addWidget(section)
         self._sidebar_expanded_widgets.append(section)
         self._add_nav(layout, "Tablas", 0, "tables")
+        self._add_nav(layout, "Automatización", 5, "automation")
         self._add_nav(layout, "Cola", 1, "queue")
         self._add_nav(layout, "Historial", 2, "history")
         self._add_nav(layout, "Vigilancia", 3, "watch")
         self._add_nav(layout, "Recordatorios", 4, "alerts")
 
-        layout.addSpacing(10)
+        layout.addSpacing(6)
         context = QLabel("CONTEXTO IMPALA")
         context.setObjectName("SideSection")
         layout.addWidget(context)
@@ -724,7 +803,7 @@ class MainWindow(QMainWindow):
         self.refresh_button.clicked.connect(
             lambda checked=False: self.refresh_catalog(manual=True)
         )
-        layout.addSpacing(7)
+        layout.addSpacing(4)
         layout.addWidget(self.refresh_button)
         layout.addStretch(1)
 
@@ -733,7 +812,7 @@ class MainWindow(QMainWindow):
         # The timestamp and catalog state can legitimately occupy four lines.
         # Keep enough vertical room so neither the date nor the final line is
         # clipped by the card's internal margins.
-        self.sidebar_status.setMinimumHeight(124)
+        self.sidebar_status.setMinimumHeight(110)
         status_layout = QVBoxLayout(self.sidebar_status)
         status_layout.setContentsMargins(12, 10, 12, 11)
         status_layout.setSpacing(3)
@@ -795,6 +874,7 @@ class MainWindow(QMainWindow):
         button = QPushButton(text)
         button.setProperty("nav", True)
         button.setProperty("active", index == 0)
+        button.setProperty("pageIndex", index)
         button.setProperty("expandedText", text)
         button.setIcon(_navigation_icon(icon_kind))
         button.setIconSize(QSize(21, 21))
@@ -812,9 +892,9 @@ class MainWindow(QMainWindow):
         self.sidebar.setFixedWidth(76 if self._sidebar_collapsed else 208)
         self._sidebar_layout.setContentsMargins(
             6 if self._sidebar_collapsed else 12,
-            15,
+            12,
             6 if self._sidebar_collapsed else 12,
-            11,
+            9,
         )
         for widget in self._sidebar_expanded_widgets:
             widget.setVisible(expanded)
@@ -850,8 +930,8 @@ class MainWindow(QMainWindow):
 
     def _navigate(self, index: int) -> None:
         self.pages.setCurrentIndex(index)
-        for position, button in enumerate(self._nav_buttons):
-            button.setProperty("active", position == index)
+        for button in self._nav_buttons:
+            button.setProperty("active", int(button.property("pageIndex")) == index)
             button.style().unpolish(button)
             button.style().polish(button)
         if index == 1:
@@ -860,6 +940,8 @@ class MainWindow(QMainWindow):
             self._refresh_history()
         elif index in {3, 4}:
             self._refresh_reminders()
+        elif index == 5:
+            self._refresh_automation_center()
         self._update_queue_progress()
 
     def _toggle_catalog_search(self) -> None:
@@ -915,6 +997,14 @@ class MainWindow(QMainWindow):
         self.search.textChanged.connect(self._catalog_search_changed)
         controls.addWidget(self.search, 1)
         controls.addStretch(1)
+        self.automatic_policy_button = QPushButton("☆  Automática")
+        self.automatic_policy_button.setObjectName("AutomaticPolicyButton")
+        self.automatic_policy_button.setFixedHeight(28)
+        self.automatic_policy_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.automatic_policy_button.clicked.connect(
+            self._edit_automatic_recreation_policy
+        )
+        controls.addWidget(self.automatic_policy_button)
         self.pending_label = QPushButton("")
         self.pending_label.setObjectName("PendingPill")
         self.pending_label.setFixedHeight(28)
@@ -938,6 +1028,7 @@ class MainWindow(QMainWindow):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setShowGrid(False)
+        self.table.setIconSize(QSize(24, 24))
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(40)
         self.table.setTextElideMode(Qt.TextElideMode.ElideRight)
@@ -955,6 +1046,7 @@ class MainWindow(QMainWindow):
             6: 88,   # Pendientes
             7: 96,   # ● Saludable
             8: 98,   # Sin cambios
+            9: 58,   # Estrella de automatización
         }
         for column, width in compact_widths.items():
             header_view.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
@@ -973,6 +1065,10 @@ class MainWindow(QMainWindow):
             6: "Estado de las estadísticas",
             7: "Nivel de riesgo",
             8: "Estado de sincronización local",
+            9: (
+                "Candidata a recreación automática. Pulsa la estrella para "
+                "usar el umbral general o programar una fecha concreta"
+            ),
         }
         for column, tooltip in header_tooltips.items():
             self.table.horizontalHeaderItem(column).setToolTip(tooltip)
@@ -1404,11 +1500,12 @@ class MainWindow(QMainWindow):
         summary_layout.addWidget(self.queue_state_label)
         layout.addWidget(summary)
 
-        self.queue_table = QTableWidget(0, 8)
+        self.queue_table = QTableWidget(0, 9)
         self.queue_table.setHorizontalHeaderLabels(
             (
                 "ID",
                 "Operación",
+                "Conexión ODBC",
                 "Tabla",
                 "Estado",
                 "Etapa",
@@ -1427,9 +1524,9 @@ class MainWindow(QMainWindow):
         self.queue_table.setAlternatingRowColors(True)
         self.queue_table.verticalHeader().setVisible(False)
         queue_header = self.queue_table.horizontalHeader()
-        queue_header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        queue_header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
-        queue_header.setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
+        queue_header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        queue_header.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        queue_header.setSectionResizeMode(8, QHeaderView.ResizeMode.Stretch)
         self.queue_table.setSortingEnabled(True)
         queue_header.setSortIndicatorShown(True)
         queue_header.setSectionsClickable(True)
@@ -1487,6 +1584,8 @@ class MainWindow(QMainWindow):
         self.history_filter_user.addItem("Todos los usuarios", "")
         self.history_filter_equipment = KeeperComboBox()
         self.history_filter_equipment.addItem("Todos los equipos", "")
+        self.history_filter_dsn = KeeperComboBox()
+        self.history_filter_dsn.addItem("Todas las conexiones", "")
         self.history_filter_operation = KeeperComboBox()
         self.history_filter_operation.addItems(
             ("Todas las operaciones", "Recreación", "Depuración", "Compute stats", "Cambio de dueño")
@@ -1502,6 +1601,7 @@ class MainWindow(QMainWindow):
         for widget in (
             self.history_filter_user,
             self.history_filter_equipment,
+            self.history_filter_dsn,
             self.history_filter_operation,
             self.history_filter_status,
         ):
@@ -1540,13 +1640,14 @@ class MainWindow(QMainWindow):
         self.history_date_to.returnPressed.connect(self._refresh_history)
         layout.addWidget(filters)
 
-        self.history_table = QTableWidget(0, 10)
+        self.history_table = QTableWidget(0, 11)
         self.history_table.setHorizontalHeaderLabels(
             (
                 "",
                 "Fecha",
                 "Usuario",
                 "Equipo",
+                "Conexión ODBC",
                 "Proceso",
                 "Tabla",
                 "Estado",
@@ -1571,10 +1672,10 @@ class MainWindow(QMainWindow):
         history_header = self.history_table.horizontalHeader()
         history_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         self.history_table.setColumnWidth(0, 30)
-        history_header.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
-        history_header.setSectionResizeMode(7, QHeaderView.ResizeMode.Fixed)
-        self.history_table.setColumnWidth(7, 92)
-        history_header.setSectionResizeMode(9, QHeaderView.ResizeMode.Stretch)
+        history_header.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        history_header.setSectionResizeMode(8, QHeaderView.ResizeMode.Fixed)
+        self.history_table.setColumnWidth(8, 92)
+        history_header.setSectionResizeMode(10, QHeaderView.ResizeMode.Stretch)
         self.history_table.setSortingEnabled(True)
         history_header.setSortIndicatorShown(True)
         history_header.setSectionsClickable(True)
@@ -1678,6 +1779,12 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(page)
         layout.setContentsMargins(22, 12, 22, 12)
         layout.setSpacing(8)
+        self._automation_refresh_timer = QTimer(self)
+        self._automation_refresh_timer.setSingleShot(True)
+        self._automation_refresh_timer.setInterval(160)
+        self._automation_refresh_timer.timeout.connect(
+            self._refresh_automation_center
+        )
 
         title_row = QHBoxLayout()
         titles = QVBoxLayout()
@@ -1767,6 +1874,197 @@ class MainWindow(QMainWindow):
         schedule_header.setSortIndicatorShown(True)
         schedule_header.setSectionsClickable(True)
         layout.addWidget(self.reminder_schedule_table, 1)
+        return page
+
+    def _build_automation_page(self) -> QWidget:
+        page = QWidget()
+        page.setObjectName("Page")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(22, 12, 22, 12)
+        layout.setSpacing(8)
+
+        title_row = QHBoxLayout()
+        titles = QVBoxLayout()
+        eyebrow = QLabel("KEEPER  /  AUTOMATIZACIÓN")
+        eyebrow.setObjectName("TopEyebrow")
+        title = QLabel("Centro de automatización")
+        title.setObjectName("PageTitle")
+        self.automation_subtitle = QLabel()
+        self.automation_subtitle.setObjectName("PageSubtitle")
+        titles.addWidget(eyebrow)
+        titles.addWidget(title)
+        titles.addWidget(self.automation_subtitle)
+        title_row.addLayout(titles)
+        title_row.addStretch(1)
+        self.automation_evaluate_button = QPushButton("Evaluar ahora")
+        self.automation_evaluate_button.clicked.connect(
+            self._evaluate_automation_from_center
+        )
+        self.automation_policy_edit_button = QPushButton("Editar política")
+        self.automation_policy_edit_button.clicked.connect(
+            self._edit_automatic_recreation_policy
+        )
+        self.automation_toggle_button = QPushButton()
+        self.automation_toggle_button.setProperty("primary", True)
+        self.automation_toggle_button.clicked.connect(
+            self._toggle_automatic_recreation_policy
+        )
+        title_row.addWidget(self.automation_evaluate_button)
+        title_row.addWidget(self.automation_policy_edit_button)
+        title_row.addWidget(self.automation_toggle_button)
+        layout.addLayout(title_row)
+
+        self.automation_policy_banner = QFrame()
+        self.automation_policy_banner.setObjectName("AutomationPolicyBanner")
+        banner_layout = QHBoxLayout(self.automation_policy_banner)
+        banner_layout.setContentsMargins(15, 9, 15, 9)
+        banner_copy = QVBoxLayout()
+        banner_copy.setSpacing(2)
+        self.automation_policy_state = QLabel()
+        self.automation_policy_state.setObjectName("AutomationPolicyState")
+        self.automation_policy_detail = QLabel()
+        self.automation_policy_detail.setObjectName("AutomationPolicyDetail")
+        self.automation_policy_detail.setWordWrap(True)
+        banner_copy.addWidget(self.automation_policy_state)
+        banner_copy.addWidget(self.automation_policy_detail)
+        banner_layout.addLayout(banner_copy, 1)
+        self.automation_next_window = QLabel()
+        self.automation_next_window.setObjectName("AutomationNextWindow")
+        self.automation_next_window.setAlignment(Qt.AlignmentFlag.AlignRight)
+        banner_layout.addWidget(self.automation_next_window)
+        layout.addWidget(self.automation_policy_banner)
+
+        metrics = QHBoxLayout()
+        metrics.setSpacing(8)
+        candidate_metric = self._metric_card("0", "CANDIDATAS", "#D99B08")
+        due_metric = self._metric_card("0", "LISTAS AHORA", "#FF796F")
+        active_metric = self._metric_card("0", "EN COLA / EJECUCIÓN", "#31D7F4")
+        blocked_metric = self._metric_card("0", "BLOQUEADAS", "#A78BFA")
+        self.automation_metric_candidates = candidate_metric[1]
+        self.automation_metric_due = due_metric[1]
+        self.automation_metric_active = active_metric[1]
+        self.automation_metric_blocked = blocked_metric[1]
+        for metric, _ in (
+            candidate_metric,
+            due_metric,
+            active_metric,
+            blocked_metric,
+        ):
+            metrics.addWidget(metric, 1)
+        layout.addLayout(metrics)
+
+        tools = QHBoxLayout()
+        tools.setSpacing(6)
+        self.automation_search = QLineEdit()
+        self.automation_search.setPlaceholderText(
+            "Filtrar por tabla, regla, estado o bloqueo…"
+        )
+        self.automation_search.setClearButtonEnabled(True)
+        self.automation_search.textChanged.connect(
+            lambda text: self._automation_refresh_timer.start()
+        )
+        tools.addWidget(self.automation_search, 1)
+        self.automation_state_filter = KeeperComboBox()
+        self.automation_state_filter.setToolTip(
+            "Filtrar las candidatas por su estado operativo"
+        )
+        for label, value in (
+            ("Todos los estados", ""),
+            ("Requiere atención", "attention"),
+            ("En curso", "active"),
+            ("Listas / ventana", "ready"),
+            ("Programadas", "scheduled"),
+            ("Pausadas", "paused"),
+        ):
+            self.automation_state_filter.addItem(label, value)
+        self.automation_state_filter.setMaximumWidth(190)
+        self.automation_state_filter.currentIndexChanged.connect(
+            lambda index: self._automation_refresh_timer.start()
+        )
+        tools.addWidget(self.automation_state_filter)
+        self.automation_dsn_filter = KeeperComboBox()
+        self.automation_dsn_filter.setToolTip(
+            "Filtrar candidatas por su conexión ODBC de origen"
+        )
+        self.automation_dsn_filter.addItem("Todas las conexiones", "")
+        self.automation_dsn_filter.setMaximumWidth(220)
+        self.automation_dsn_filter.currentIndexChanged.connect(
+            lambda index: self._automation_refresh_timer.start()
+        )
+        tools.addWidget(self.automation_dsn_filter)
+        manage_button = QPushButton("Gestionar estrellas")
+        manage_button.clicked.connect(lambda checked=False: self._navigate(0))
+        tools.addWidget(manage_button)
+        self.automation_open_button = QPushButton("Abrir en Tablas")
+        self.automation_open_button.setEnabled(False)
+        self.automation_open_button.clicked.connect(
+            self._open_selected_automation_context
+        )
+        self.automation_edit_button = QPushButton("Editar regla")
+        self.automation_edit_button.setProperty("primary", True)
+        self.automation_edit_button.setEnabled(False)
+        self.automation_edit_button.clicked.connect(
+            self._edit_selected_automation_candidate
+        )
+        tools.addWidget(self.automation_open_button)
+        tools.addWidget(self.automation_edit_button)
+        layout.addLayout(tools)
+
+        self.automation_empty_hint = QLabel()
+        self.automation_empty_hint.setObjectName("AutomationEmptyHint")
+        self.automation_empty_hint.setWordWrap(True)
+        self.automation_empty_hint.hide()
+        layout.addWidget(self.automation_empty_hint)
+
+        self.automation_table = QTableWidget(0, 9)
+        self.automation_table.setObjectName("AutomationTable")
+        self.automation_table.setHorizontalHeaderLabels(
+            (
+                "",
+                "Conexión ODBC",
+                "Tabla",
+                "Dueño",
+                "Regla",
+                "Próxima ejecución",
+                "Edad",
+                "Estado",
+                "Detalle / bloqueo",
+            )
+        )
+        self.automation_table.setEditTriggers(
+            QAbstractItemView.EditTrigger.NoEditTriggers
+        )
+        self.automation_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        self.automation_table.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+        self.automation_table.setAlternatingRowColors(True)
+        self.automation_table.setShowGrid(False)
+        self.automation_table.setIconSize(QSize(24, 24))
+        self.automation_table.verticalHeader().setVisible(False)
+        self.automation_table.verticalHeader().setDefaultSectionSize(42)
+        automation_header = self.automation_table.horizontalHeader()
+        automation_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.automation_table.setColumnWidth(0, 42)
+        automation_header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        for column in (1, 3, 4, 5, 6, 7):
+            automation_header.setSectionResizeMode(
+                column, QHeaderView.ResizeMode.ResizeToContents
+            )
+        automation_header.setSectionResizeMode(8, QHeaderView.ResizeMode.Stretch)
+        self.automation_table.setSortingEnabled(True)
+        automation_header.setSortIndicatorShown(True)
+        automation_header.setSectionsClickable(True)
+        automation_header.setSortIndicator(7, Qt.SortOrder.DescendingOrder)
+        self.automation_table.itemSelectionChanged.connect(
+            self._automation_selection_changed
+        )
+        self.automation_table.cellDoubleClicked.connect(
+            self._automation_table_double_clicked
+        )
+        layout.addWidget(self.automation_table, 1)
         return page
 
     def _build_terminal(self) -> QWidget:
@@ -2017,14 +2315,29 @@ class MainWindow(QMainWindow):
     def refresh_views(self) -> None:
         self._refresh_mode_status()
         self._refresh_last_refresh()
+        self._refresh_automatic_policy_button()
         self._refresh_table()
         self._refresh_queue()
         self._refresh_history()
         self._refresh_reminders()
+        self._refresh_automation_center()
 
     def _populate_dsns(self) -> None:
         current = self.runtime.settings.impala.dsn.strip()
         candidates = list(self.runtime.impala_dsns)
+        known_keys = {candidate.casefold() for candidate in candidates}
+        for profile in self.runtime.settings.dsn_profiles:
+            profile_dsn = profile.dsn.strip()
+            if profile_dsn and profile_dsn.casefold() not in known_keys:
+                candidates.append(profile_dsn)
+                known_keys.add(profile_dsn.casefold())
+        for automatic_candidate in (
+            self.runtime.settings.automatic_recreation.candidates
+        ):
+            candidate_dsn = automatic_candidate.dsn.strip()
+            if candidate_dsn and candidate_dsn.casefold() not in known_keys:
+                candidates.append(candidate_dsn)
+                known_keys.add(candidate_dsn.casefold())
         if current and current.casefold() not in {
             candidate.casefold() for candidate in candidates
         }:
@@ -2213,9 +2526,12 @@ class MainWindow(QMainWindow):
         if (
             self._catalog_sync_in_progress
             and scoped_owner.casefold() == self._sync_owner.casefold()
+            and dsn.casefold() == self._sync_dsn.casefold()
         ):
             return "syncing", {}
-        refresh = self.runtime.catalog.last_refresh(scoped_owner) or {}
+        refresh = self.runtime.catalog.last_refresh(
+            scoped_owner, self.runtime.settings.impala.dsn
+        ) or {}
         if not refresh:
             return "unverified", refresh
         expected = dsn.casefold()
@@ -2348,6 +2664,1251 @@ class MainWindow(QMainWindow):
             self.runtime.settings.risk_window_end_day,
         )
 
+    def _automatic_candidate_for(
+        self,
+        table_name: str,
+        source_dsn: str = "",
+    ) -> Optional[AutomaticRecreationCandidate]:
+        table_key = str(table_name or "").strip().casefold()
+        dsn_key = str(
+            source_dsn or self.runtime.settings.impala.dsn
+        ).strip().casefold()
+        return next(
+            (
+                candidate
+                for candidate in self.runtime.settings.automatic_recreation.candidates
+                if candidate.dsn.casefold() == dsn_key
+                and candidate.table_name.casefold() == table_key
+            ),
+            None,
+        )
+
+    def _automatic_candidate_summary(
+        self,
+        candidate: AutomaticRecreationCandidate,
+    ) -> str:
+        policy = self.runtime.settings.automation_for_dsn(candidate.dsn)
+        if candidate.trigger_type == "date":
+            try:
+                target = date.fromisoformat(candidate.target_date).strftime("%d/%m/%Y")
+            except ValueError:
+                target = candidate.target_date or "fecha no válida"
+            summary = "Fecha concreta · {}".format(target)
+        else:
+            summary = "Umbral del DSN · {} días".format(policy.threshold_days)
+        if candidate.last_enqueued_slot:
+            outcome = {
+                "queued": "en cola",
+                "succeeded": "ciclo correcto",
+                "failed": "último intento fallido",
+                "canceled": "último intento cancelado",
+                "interrupted": "ciclo interrumpido",
+                "recovery_required": "requiere recuperación",
+                "rolled_back": "ciclo revertido",
+            }.get(candidate.last_outcome, "ciclo cerrado")
+            summary += " · " + outcome
+        if not policy.enabled:
+            summary += " · automatización pausada"
+        return summary
+
+    def _automatic_maintenance_summary(self, source_dsn: str = "") -> str:
+        selected_dsn = source_dsn or self.runtime.settings.impala.dsn
+        policy = self.runtime.settings.automation_for_dsn(selected_dsn)
+        if not policy.maintenance_window_enabled:
+            return "sin restricción horaria"
+        if policy.maintenance_weekdays == list(range(7)):
+            days = "todos los días"
+        else:
+            labels = ("L", "M", "X", "J", "V", "S", "D")
+            days = ", ".join(labels[index] for index in policy.maintenance_weekdays)
+        return "{} · {}–{}".format(
+            days,
+            policy.maintenance_window_start,
+            policy.maintenance_window_end,
+        )
+
+    def _set_automatic_star(
+        self,
+        item: QTableWidgetItem,
+        entry: CatalogEntry,
+        candidate: Optional[AutomaticRecreationCandidate],
+    ) -> None:
+        active = candidate is not None
+        item.setData(_SORT_ROLE, 1 if active else 0)
+        item.setText("")
+        item.setIcon(_automatic_star_icon(active))
+        item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        if candidate is None:
+            item.setToolTip(
+                "Sin automatización · pulsa la silueta para marcar {} como candidata"
+                .format(entry.table_name)
+            )
+        else:
+            item.setToolTip(
+                "Candidata automática · {}\nPulsa para editar la regla o quitar la estrella."
+                .format(self._automatic_candidate_summary(candidate))
+            )
+
+    def _refresh_automatic_policy_button(self) -> None:
+        if not hasattr(self, "automatic_policy_button"):
+            return
+        policy = self.runtime.settings.automatic_recreation
+        active_dsn = self.runtime.settings.impala.dsn.strip().casefold()
+        effective_policy = self.runtime.settings.automation_for_dsn(active_dsn)
+        count = sum(
+            1
+            for candidate in policy.candidates
+            if candidate.dsn.casefold() == active_dsn
+        )
+        if effective_policy.enabled:
+            self.automatic_policy_button.setText(
+                "★  Automática · {}".format(count)
+            )
+            self.automatic_policy_button.setStyleSheet(
+                "color:#6B4700; background:#FFF2BF; border:1px solid #D9A514; "
+                "border-radius:7px; padding:3px 10px; font-weight:800;"
+            )
+            state = "activa"
+        else:
+            self.automatic_policy_button.setText(
+                "☆  Automática · {}".format(count)
+            )
+            self.automatic_policy_button.setStyleSheet("")
+            state = (
+                "pausada para este DSN"
+                if policy.enabled
+                else "pausada globalmente"
+            )
+        self.automatic_policy_button.setToolTip(
+            "Política {} · umbral del DSN: {} días · {} candidata(s) · {}"
+            .format(
+                state,
+                effective_policy.threshold_days,
+                count,
+                self._automatic_maintenance_summary(active_dsn),
+            )
+        )
+
+    def _edit_automatic_recreation_policy(self) -> None:
+        policy = self.runtime.settings.automatic_recreation
+        active_dsn = self.runtime.settings.impala.dsn.strip()
+        profile = self.runtime.settings.profile_for_dsn(active_dsn)
+        if profile is None:
+            QMessageBox.warning(
+                self, "Recreación automática", "Seleccione primero un DSN ODBC."
+            )
+            return
+        dialog = AutomaticRecreationPolicyDialog(
+            policy.enabled,
+            profile.threshold_days,
+            sum(1 for value in policy.candidates if value.dsn.casefold() == active_dsn.casefold()),
+            profile.maintenance_window_enabled,
+            profile.maintenance_window_start,
+            profile.maintenance_window_end,
+            profile.maintenance_weekdays,
+            self,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        previous = deepcopy(policy)
+        previous_profile = deepcopy(profile)
+        (
+            policy.enabled,
+            profile.threshold_days,
+            profile.maintenance_window_enabled,
+            profile.maintenance_window_start,
+            profile.maintenance_window_end,
+            profile.maintenance_weekdays,
+        ) = dialog.values()
+        try:
+            self.runtime.update_settings(self.runtime.settings)
+        except (OSError, TypeError, ValueError) as error:
+            self.runtime.settings.automatic_recreation = previous
+            profile_index = self.runtime.settings.dsn_profiles.index(profile)
+            self.runtime.settings.dsn_profiles[profile_index] = previous_profile
+            QMessageBox.warning(self, "Recreación automática", str(error))
+            return
+        self._append_terminal(
+            "SUCCESS",
+            "Automatización",
+            "Política {} · umbral del DSN {} días · {} tabla(s) candidata(s) · {}".format(
+                "activada" if policy.enabled else "pausada",
+                profile.threshold_days,
+                sum(1 for value in policy.candidates if value.dsn.casefold() == active_dsn.casefold()),
+                self._automatic_maintenance_summary(active_dsn),
+            ),
+        )
+        self._refresh_table()
+        self._refresh_automatic_policy_button()
+        self._refresh_automation_center()
+        if policy.enabled:
+            self._evaluate_due_automatic_recreations(datetime.now())
+
+    def _edit_automatic_candidate(self, row: int) -> None:
+        table_name = self._table_name_at_row(row)
+        entry = self._entries_by_name.get(table_name)
+        if entry is None:
+            return
+        self._edit_automatic_candidate_record(table_name, entry)
+
+    def _edit_automatic_candidate_record(
+        self,
+        table_name: str,
+        entry: Optional[CatalogEntry],
+        *,
+        source_dsn: str = "",
+    ) -> None:
+        candidate_dsn = str(
+            source_dsn or self.runtime.settings.impala.dsn
+        ).strip()
+        if not candidate_dsn:
+            QMessageBox.warning(
+                self,
+                "Recreación automática",
+                "Seleccione y valide un DSN antes de programar esta tabla.",
+            )
+            return
+        policy = self.runtime.settings.automatic_recreation
+        existing = self._automatic_candidate_for(table_name, candidate_dsn)
+        if entry is None and existing is None:
+            return
+        dialog = AutomaticRecreationCandidateDialog(
+            table_name,
+            self.runtime.settings.automation_for_dsn(candidate_dsn).threshold_days,
+            existing,
+            self,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        previous = deepcopy(policy)
+        candidates = [
+            candidate
+            for candidate in policy.candidates
+            if not (
+                candidate.dsn.casefold() == candidate_dsn.casefold()
+                and candidate.table_name.casefold() == table_name.casefold()
+            )
+        ]
+        if dialog.remove_requested:
+            policy.candidates = candidates
+            action = "Estrella retirada"
+        else:
+            trigger_type, target_date = dialog.values()
+            candidates.append(
+                AutomaticRecreationCandidate(
+                    table_name=table_name,
+                    owner=entry.owner if entry is not None else existing.owner,
+                    dsn=candidate_dsn,
+                    trigger_type=trigger_type,
+                    target_date=target_date,
+                    # Saving a rule is an explicit reprogramming action.
+                    last_enqueued_slot="",
+                )
+            )
+            policy.candidates = candidates
+            if existing is None and not previous.candidates:
+                policy.enabled = True
+            action = "Estrella dorada activada"
+        try:
+            self.runtime.update_settings(
+                self.runtime.settings,
+                reprogrammed_automation_keys={(candidate_dsn, table_name)},
+            )
+        except (OSError, TypeError, ValueError) as error:
+            self.runtime.settings.automatic_recreation = previous
+            QMessageBox.warning(self, "Recreación automática", str(error))
+            return
+        self._append_terminal(
+            "SUCCESS",
+            table_name,
+            "{} para recreación automática{}".format(
+                action,
+                (
+                    " · {}".format(
+                        self._automatic_candidate_summary(
+                            self._automatic_candidate_for(table_name, candidate_dsn)
+                        )
+                    )
+                    if not dialog.remove_requested
+                    else ""
+                ),
+            ),
+        )
+        self._refresh_table()
+        self._refresh_automatic_policy_button()
+        self._refresh_automation_center()
+        if policy.enabled and not dialog.remove_requested:
+            self._evaluate_due_automatic_recreations(datetime.now())
+
+    def _catalog_entry_for_automatic_candidate(
+        self,
+        candidate: AutomaticRecreationCandidate,
+    ) -> Optional[CatalogEntry]:
+        candidate_dsn = candidate.dsn.strip()
+        owners = [candidate.owner]
+        owners.extend(
+            owner
+            for owner in self.runtime.catalog.owners(candidate_dsn)
+            if owner.casefold() != candidate.owner.casefold()
+        )
+        for owner in owners:
+            try:
+                entries = self.runtime.catalog.list_for_owner(owner, candidate_dsn)
+            except (InvalidIdentifierError, OSError, ValueError):
+                continue
+            for entry in entries:
+                if entry.table_name.casefold() == candidate.table_name.casefold():
+                    return entry
+        return None
+
+    def _complete_automatic_recreation_cycle(
+        self,
+        table_name: str,
+        *,
+        source_dsn: str,
+        explicit_slot: str = "",
+        entry: Optional[CatalogEntry] = None,
+        outcome: str = "",
+        job_id: str = "",
+    ) -> bool:
+        if not source_dsn.strip():
+            return False
+        candidate = self._automatic_candidate_for(table_name, source_dsn)
+        if candidate is None:
+            return False
+        profile = self.runtime.settings.profile_for_dsn(source_dsn)
+        profile_now = (
+            datetime.now(timezone_for_name(profile.timezone_name)).replace(
+                tzinfo=None
+            )
+            if profile is not None
+            else datetime.now()
+        )
+        slot = str(explicit_slot or "").removeprefix("pending:")
+        if not slot:
+            if candidate.trigger_type == "date":
+                try:
+                    target = date.fromisoformat(candidate.target_date)
+                except ValueError:
+                    return False
+                if profile_now.date() >= target:
+                    slot = "date:{}".format(target.isoformat())
+            else:
+                current_entry = entry or self._catalog_entry_for_automatic_candidate(
+                    candidate
+                )
+                if current_entry is None:
+                    return False
+                decision = automatic_recreation_decision(
+                    candidate,
+                    current_entry,
+                    self.runtime.settings.automation_for_dsn(
+                        source_dsn
+                    ).threshold_days,
+                    profile_now.date(),
+                )
+                if decision.due:
+                    slot = decision.slot
+        if not slot:
+            return False
+        normalized_outcome = str(outcome or "").strip().lower()
+        changed = candidate.last_enqueued_slot != slot
+        candidate.last_enqueued_slot = slot
+        if normalized_outcome and (
+            candidate.last_outcome != normalized_outcome
+            or candidate.last_job_id != str(job_id or "")
+        ):
+            candidate.last_outcome = normalized_outcome
+            candidate.last_outcome_at = profile_now.isoformat(timespec="seconds")
+            candidate.last_job_id = str(job_id or "")
+            changed = True
+        if not changed:
+            return False
+        try:
+            self.runtime.settings = (
+                self.runtime.settings_store.merge_automation_runtime(
+                    self.runtime.settings
+                )
+            )
+        except (OSError, TypeError, ValueError) as error:
+            self._append_terminal(
+                "ERROR",
+                "Automatización",
+                "No fue posible cerrar el ciclo automático de {}: {}".format(
+                    table_name, error
+                ),
+            )
+        return True
+
+    def _complete_automatic_queue_item(
+        self,
+        item: QueueItem,
+        *,
+        outcome: str = "",
+    ) -> bool:
+        if item.operation != "recreate":
+            return False
+        slots = item.options.get("_automatic_slots") or {}
+        slot = str(slots.get(item.entry.table_name.casefold()) or "")
+        resolved_outcome = outcome or {
+            "succeeded": "succeeded",
+            "failed": "failed",
+            "canceled": "canceled",
+        }.get(item.status, "")
+        return self._complete_automatic_recreation_cycle(
+            item.entry.table_name,
+            source_dsn=item.source_dsn,
+            explicit_slot=slot,
+            entry=item.entry,
+            outcome=resolved_outcome,
+            job_id=item.job_id,
+        )
+
+    def _automation_center_record(
+        self,
+        candidate: AutomaticRecreationCandidate,
+        entry: Optional[CatalogEntry],
+        queue_item: Optional[QueueItem],
+        recovery: Optional[Dict[str, Any]],
+        journal_job: Optional[Dict[str, Any]],
+        now: datetime,
+    ) -> Dict[str, Any]:
+        profile = self.runtime.settings.profile_for_dsn(candidate.dsn)
+        profile_timezone = (
+            profile.timezone_name if profile is not None else "America/Bogota"
+        )
+        if profile is not None:
+            now = datetime.now(timezone_for_name(profile_timezone)).replace(
+                tzinfo=None
+            )
+        policy = self.runtime.settings.automation_for_dsn(candidate.dsn)
+        window = automatic_maintenance_window(policy, now)
+
+        def first_eligible_time(day: date) -> Optional[datetime]:
+            baseline = datetime.combine(day, datetime.min.time())
+            if not policy.maintenance_window_enabled:
+                return baseline
+            projected_window = automatic_maintenance_window(policy, baseline)
+            return baseline if projected_window.open else projected_window.next_open
+
+        if candidate.trigger_type == "date":
+            try:
+                target = date.fromisoformat(candidate.target_date)
+                rule = "Fecha · {}".format(target.strftime("%d/%m/%Y"))
+            except ValueError:
+                target = None
+                rule = "Fecha no válida"
+        else:
+            target = None
+            rule = "Edad ≥ {} días".format(policy.threshold_days)
+
+        decision = (
+            automatic_recreation_decision(
+                candidate,
+                entry,
+                policy.threshold_days,
+                now.date(),
+            )
+            if entry is not None
+            else None
+        )
+        next_sort = "9999-12-31T23:59:59"
+        if candidate.trigger_type == "date":
+            expected_slot = "date:{}".format(candidate.target_date)
+            date_attended = candidate.last_enqueued_slot.removeprefix(
+                "pending:"
+            ) == expected_slot
+            if date_attended:
+                next_execution = (
+                    "Ciclo atendido"
+                    if candidate.last_outcome == "succeeded"
+                    else "Ciclo cerrado"
+                )
+            elif target is not None and target > now.date():
+                eligible = first_eligible_time(target)
+                if eligible is None:
+                    next_execution = "Sin ventana disponible"
+                elif policy.maintenance_window_enabled:
+                    next_execution = eligible.strftime("%d/%m/%Y %H:%M")
+                    next_sort = eligible.isoformat()
+                else:
+                    next_execution = target.strftime("%d/%m/%Y")
+                    next_sort = eligible.isoformat()
+            elif not policy.enabled:
+                next_execution = "Al activar"
+                next_sort = now.isoformat()
+            elif window.open:
+                next_execution = "Ahora"
+                next_sort = now.isoformat()
+            elif window.next_open is not None:
+                next_execution = window.next_open.strftime("%d/%m/%Y %H:%M")
+                next_sort = window.next_open.isoformat()
+            else:
+                next_execution = "Sin ventana disponible"
+        elif entry is None:
+            next_execution = "Pendiente de catálogo"
+        elif decision is not None and decision.rearm:
+            missing_days = max(0, policy.threshold_days - int(entry.age_days))
+            projected = now.date() + timedelta(days=missing_days)
+            eligible = first_eligible_time(projected)
+            if eligible is None:
+                next_execution = "Sin ventana disponible"
+            else:
+                next_execution = "Est. {}".format(
+                    eligible.strftime(
+                        "%d/%m/%Y %H:%M"
+                        if policy.maintenance_window_enabled
+                        else "%d/%m/%Y"
+                    )
+                )
+                next_sort = eligible.isoformat()
+        elif candidate.last_enqueued_slot:
+            next_execution = "Esperando rejuvenecimiento"
+        elif decision is not None and decision.due:
+            if not policy.enabled:
+                next_execution = "Al activar"
+                next_sort = now.isoformat()
+            elif window.open:
+                next_execution = "Ahora"
+                next_sort = now.isoformat()
+            elif window.next_open is not None:
+                next_execution = window.next_open.strftime("%d/%m/%Y %H:%M")
+                next_sort = window.next_open.isoformat()
+            else:
+                next_execution = "Sin ventana disponible"
+        else:
+            missing_days = max(0, policy.threshold_days - int(entry.age_days))
+            projected = now.date() + timedelta(days=missing_days)
+            eligible = first_eligible_time(projected)
+            if eligible is None:
+                next_execution = "Sin ventana disponible"
+            else:
+                next_execution = "Est. {}".format(
+                    eligible.strftime(
+                        "%d/%m/%Y %H:%M"
+                        if policy.maintenance_window_enabled
+                        else "%d/%m/%Y"
+                    )
+                )
+                next_sort = eligible.isoformat()
+
+        state_key = "waiting"
+        state = "En espera"
+        detail = decision.description if decision is not None else "Sin señal de catálogo"
+        current_slot = candidate.last_enqueued_slot.removeprefix("pending:")
+        journal_slot = str(
+            ((journal_job or {}).get("request") or {}).get("schedule_slot") or ""
+        )
+        journal_is_current = bool(current_slot and journal_slot == current_slot)
+        journal_status = str((journal_job or {}).get("status") or "")
+        if recovery is not None:
+            state_key = "recovery"
+            state = "Recuperación"
+            detail = "Existe una recreación interrumpida en estado {}".format(
+                str(recovery.get("state") or "pendiente")
+            )
+        elif queue_item is not None and queue_item.status in {
+            "pending",
+            "running",
+            "canceling",
+        }:
+            state_key = queue_item.status
+            state = {
+                "pending": "En cola",
+                "running": "Ejecutando",
+                "canceling": "Cancelando",
+            }[queue_item.status]
+            source = (
+                "automática"
+                if queue_item.options.get("_automatic_recreation")
+                else "manual"
+            )
+            detail = "Recreación {} · {}".format(source, queue_item.stage_label)
+            if queue_item.status == "pending" and self.operation_queue.paused:
+                detail += " · cola pausada"
+        elif not self.runtime.dsn_is_available(candidate.dsn):
+            state_key = "blocked"
+            state = "Bloqueada"
+            detail = (
+                "El DSN {} no está disponible; Keeper no cambiará a otra conexión"
+                .format(candidate.dsn)
+            )
+        elif entry is None:
+            state_key = "blocked"
+            state = "Bloqueada"
+            detail = "La tabla no está disponible en un catálogo validado para este DSN"
+        elif entry.local_state == "conflict":
+            state_key = "blocked"
+            state = "Bloqueada"
+            detail = "Conflicto local pendiente de resolución"
+        elif (
+            queue_item is not None
+            and queue_item.options.get("_automatic_recreation")
+            and queue_item.status in {"failed", "canceled"}
+        ):
+            state_key = "review"
+            state = "Revisión" if queue_item.status == "failed" else "Cancelada"
+            detail = queue_item.error or (
+                "El ciclo automático falló y puede reintentarse desde Cola"
+                if queue_item.status == "failed"
+                else "El ciclo automático fue cancelado antes de completarse"
+            )
+        elif (
+            journal_is_current
+            and journal_status
+            in {"failed", "interrupted", "recovery_required", "rolled_back"}
+        ):
+            state_key = "review"
+            state = "Revertida" if journal_status == "rolled_back" else "Revisión"
+            detail = str(
+                (journal_job or {}).get("error")
+                or (
+                    "El último ciclo fue revertido de forma segura"
+                    if journal_status == "rolled_back"
+                    else "El último ciclo requiere revisión"
+                )
+            )
+        elif candidate.last_outcome in {
+            "failed",
+            "canceled",
+            "interrupted",
+            "recovery_required",
+            "rolled_back",
+        }:
+            state_key = "review"
+            state = {
+                "canceled": "Cancelada",
+                "rolled_back": "Revertida",
+            }.get(candidate.last_outcome, "Revisión")
+            outcome_at = format_timezone_timestamp(
+                candidate.last_outcome_at, profile_timezone
+            )
+            detail = {
+                "failed": "El último intento de este ciclo falló",
+                "canceled": "El último intento de este ciclo fue cancelado",
+                "interrupted": "El último intento quedó interrumpido",
+                "recovery_required": "El ciclo requiere recuperación",
+                "rolled_back": "El ciclo fue revertido de forma segura",
+            }[candidate.last_outcome]
+            if outcome_at:
+                detail += " · " + outcome_at
+        elif not policy.enabled:
+            state_key = "paused"
+            state = "Pausada"
+            detail = "La política global está pausada; la estrella se conserva"
+        else:
+            if decision is not None and decision.due:
+                if window.open:
+                    state_key = "due"
+                    state = "Lista ahora"
+                    detail = decision.description
+                else:
+                    state_key = "window"
+                    state = "Fuera de ventana"
+                    detail = window.description
+            elif candidate.last_enqueued_slot and not (
+                decision is not None and decision.rearm
+            ):
+                state_key = "attended"
+                state = "Ciclo atendido"
+                if journal_is_current and journal_status == "succeeded":
+                    finished_at = str(
+                        (journal_job or {}).get("finished_at")
+                        or (journal_job or {}).get("created_at")
+                        or ""
+                    )
+                    finished_label = format_timezone_timestamp(
+                        finished_at, profile_timezone
+                    )
+                    detail = "Último ciclo automático correcto{} · trabajo {}".format(
+                        " · " + finished_label if finished_label else "",
+                        str((journal_job or {}).get("id") or "")[:8],
+                    )
+                else:
+                    detail = "Keeper ya cerró esta condición; no se duplicará"
+                    outcome_at = format_timezone_timestamp(
+                        candidate.last_outcome_at, profile_timezone
+                    )
+                    if outcome_at:
+                        detail += " · " + outcome_at
+            elif candidate.trigger_type == "date":
+                state_key = "scheduled"
+                state = "Programada"
+                detail = decision.description if decision is not None else rule
+            else:
+                state_key = "waiting"
+                state = "En espera"
+                detail = decision.description if decision is not None else rule
+
+        action_target = "table"
+        if state_key in {"pending", "running", "canceling"}:
+            action_target = "queue"
+        elif state_key == "review":
+            if queue_item is not None:
+                action_target = "queue"
+            elif journal_job is not None or candidate.last_job_id:
+                action_target = "history"
+        elif state_key == "recovery" or (
+            state_key in {"attended", "paused"}
+            and (journal_is_current or bool(candidate.last_job_id))
+        ):
+            action_target = "history"
+        return {
+            "candidate": candidate,
+            "entry": entry,
+            "rule": rule,
+            "next_execution": next_execution,
+            "next_sort": next_sort,
+            "age": int(entry.age_days) if entry is not None else -1,
+            "state_key": state_key,
+            "state": state,
+            "detail": detail,
+            "action_target": action_target,
+        }
+
+    def _refresh_automation_center(self) -> None:
+        if not hasattr(self, "automation_table"):
+            return
+        policy = self.runtime.settings.automatic_recreation
+        now = datetime.now()
+        candidates = sorted(
+            policy.candidates,
+            key=lambda value: (value.dsn.casefold(), value.table_name.casefold()),
+        )
+        candidate_dsns_by_key: Dict[str, str] = {}
+        for candidate in candidates:
+            candidate_dsns_by_key.setdefault(
+                candidate.dsn.casefold(), candidate.dsn
+            )
+        candidate_dsns = sorted(candidate_dsns_by_key.values(), key=str.casefold)
+        profile_policies = [
+            self.runtime.settings.automation_for_dsn(source_dsn)
+            for source_dsn in candidate_dsns
+        ]
+        profile_windows = [
+            automatic_maintenance_window(value, now) for value in profile_policies
+        ]
+        any_window_open = any(value.open for value in profile_windows)
+        next_profile_window = min(
+            (
+                value.next_open
+                for value in profile_windows
+                if value.next_open is not None
+            ),
+            default=None,
+        )
+        selected_dsn_filter = str(self.automation_dsn_filter.currentData() or "")
+        self.automation_dsn_filter.blockSignals(True)
+        self.automation_dsn_filter.clear()
+        self.automation_dsn_filter.addItem("Todas las conexiones", "")
+        for source_dsn in candidate_dsns:
+            self.automation_dsn_filter.addItem(source_dsn, source_dsn)
+        selected_dsn_index = self.automation_dsn_filter.findData(
+            selected_dsn_filter
+        )
+        self.automation_dsn_filter.setCurrentIndex(
+            selected_dsn_index if selected_dsn_index >= 0 else 0
+        )
+        self.automation_dsn_filter.blockSignals(False)
+
+        entries_by_key: Dict[tuple[str, str], CatalogEntry] = {}
+        for source_dsn in candidate_dsns:
+            try:
+                owners = self.runtime.catalog.owners(source_dsn)
+            except (InvalidIdentifierError, OSError, ValueError, sqlite3.Error):
+                owners = []
+            for owner in owners:
+                try:
+                    for entry in self.runtime.catalog.list_for_owner(
+                        owner, source_dsn
+                    ):
+                        entries_by_key[
+                            (source_dsn.casefold(), entry.table_name.casefold())
+                        ] = entry
+                except (InvalidIdentifierError, OSError, ValueError, sqlite3.Error):
+                    continue
+        recoveries: Dict[tuple[str, str], Dict[str, Any]] = {}
+        try:
+            pending_recoveries = self.runtime.pending_recoveries()
+        except (OSError, ValueError, sqlite3.Error):
+            pending_recoveries = []
+        for recovery in pending_recoveries:
+            recovery_dsn = str(
+                (recovery.get("request") or {}).get("source_dsn") or ""
+            ).strip()
+            table_key = str(recovery.get("table_name") or "").casefold()
+            if recovery_dsn:
+                recoveries[(recovery_dsn.casefold(), table_key)] = recovery
+            else:
+                # Legacy recovery rows without a DSN are intentionally
+                # ambiguous and therefore block every matching candidate.
+                for candidate in candidates:
+                    if candidate.table_name.casefold() == table_key:
+                        recoveries[(candidate.dsn.casefold(), table_key)] = recovery
+        latest_queue: Dict[tuple[str, str], QueueItem] = {}
+        for item in reversed(self.operation_queue.snapshot()):
+            key = (item.source_dsn.casefold(), item.entry.table_name.casefold())
+            if (
+                item.operation == "recreate"
+                and (
+                    item.status in {"pending", "running", "canceling"}
+                    or item.options.get("_automatic_recreation")
+                )
+                and key not in latest_queue
+            ):
+                latest_queue[key] = item
+        latest_jobs: Dict[tuple[str, str], Dict[str, Any]] = {}
+        for source_dsn in candidate_dsns:
+            try:
+                dsn_jobs = self.runtime.journal.latest_automatic_recreations(
+                    source_dsn
+                )
+            except (OSError, ValueError, sqlite3.Error):
+                continue
+            for table_key, job in dsn_jobs.items():
+                latest_jobs[(source_dsn.casefold(), table_key)] = job
+        records = [
+            self._automation_center_record(
+                candidate,
+                entries_by_key.get(
+                    (candidate.dsn.casefold(), candidate.table_name.casefold())
+                ),
+                latest_queue.get(
+                    (candidate.dsn.casefold(), candidate.table_name.casefold())
+                ),
+                recoveries.get(
+                    (candidate.dsn.casefold(), candidate.table_name.casefold())
+                ),
+                latest_jobs.get(
+                    (candidate.dsn.casefold(), candidate.table_name.casefold())
+                ),
+                now,
+            )
+            for candidate in candidates
+        ]
+
+        query = self.automation_search.text().strip().casefold()
+        state_filter = str(self.automation_state_filter.currentData() or "")
+        dsn_filter = str(self.automation_dsn_filter.currentData() or "").casefold()
+        state_groups = {
+            "attention": {"blocked", "review", "recovery"},
+            "active": {"pending", "running", "canceling", "recovery"},
+            "ready": {"due", "window"},
+            "scheduled": {"scheduled", "waiting", "attended"},
+            "paused": {"paused"},
+        }
+        visible_records = [
+            record
+            for record in records
+            if (not dsn_filter or record["candidate"].dsn.casefold() == dsn_filter)
+            and (
+                not state_filter
+                or record["state_key"] in state_groups.get(state_filter, set())
+            )
+            and (
+                not query
+                or query
+                in " ".join(
+                    (
+                        record["candidate"].table_name,
+                        record["candidate"].dsn,
+                        record["candidate"].owner,
+                        record["rule"],
+                        record["state"],
+                        record["detail"],
+                    )
+                ).casefold()
+            )
+        ]
+        selected_key = self._selected_automation_key()
+        scroll_position = self.automation_table.verticalScrollBar().value()
+        sort_column = self.automation_table.horizontalHeader().sortIndicatorSection()
+        sort_order = self.automation_table.horizontalHeader().sortIndicatorOrder()
+        sorting_enabled = self.automation_table.isSortingEnabled()
+        self.automation_table.blockSignals(True)
+        self.automation_table.setSortingEnabled(False)
+        self.automation_table.setRowCount(len(visible_records))
+        state_order = {
+            "blocked": 9,
+            "review": 8,
+            "recovery": 7,
+            "running": 6,
+            "canceling": 6,
+            "pending": 5,
+            "due": 4,
+            "window": 3,
+            "scheduled": 2,
+            "waiting": 1,
+            "attended": 0,
+            "paused": -1,
+        }
+        state_colors = {
+            "blocked": "#805AD5",
+            "review": "#C43E38",
+            "recovery": "#805AD5",
+            "running": "#087B91",
+            "canceling": "#B87900",
+            "pending": "#087B91",
+            "due": "#D34F45",
+            "window": "#B87900",
+            "scheduled": "#356AA0",
+            "waiting": "#526B76",
+            "attended": "#178A68",
+            "paused": "#7B8990",
+        }
+        for row, record in enumerate(visible_records):
+            candidate = record["candidate"]
+            star = SortableTableItem("", 1)
+            star.setIcon(_automatic_star_icon(True))
+            star.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            star.setToolTip(self._automatic_candidate_summary(candidate))
+            self.automation_table.setItem(row, 0, star)
+            values = (
+                candidate.dsn,
+                candidate.table_name,
+                record["entry"].owner if record["entry"] is not None else candidate.owner,
+                record["rule"],
+                record["next_execution"],
+                "{} días".format(record["age"]) if record["age"] >= 0 else "—",
+                record["state"],
+                record["detail"],
+            )
+            sort_values = (
+                candidate.dsn.casefold(),
+                candidate.table_name.casefold(),
+                (record["entry"].owner if record["entry"] is not None else candidate.owner).casefold(),
+                record["rule"].casefold(),
+                record["next_sort"],
+                record["age"],
+                state_order.get(record["state_key"], 0),
+                record["detail"].casefold(),
+            )
+            for column, (value, sort_value) in enumerate(
+                zip(values, sort_values), start=1
+            ):
+                item = SortableTableItem(value, sort_value)
+                item.setToolTip(str(value))
+                if column == 2:
+                    item.setData(_TABLE_NAME_ROLE, candidate.table_name)
+                    item.setData(_AUTOMATION_DSN_ROLE, candidate.dsn)
+                    item.setData(
+                        _AUTOMATION_TARGET_ROLE, record["action_target"]
+                    )
+                if column in {1, 3, 4, 5, 6, 7}:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.automation_table.setItem(row, column, item)
+            self.automation_table.item(row, 7).setForeground(
+                QBrush(QColor(state_colors.get(record["state_key"], "#526B76")))
+            )
+        self.automation_table.setSortingEnabled(sorting_enabled)
+        if sorting_enabled and sort_column >= 0:
+            self.automation_table.sortItems(sort_column, sort_order)
+        self.automation_table.blockSignals(False)
+        selected_row = next(
+            (
+                row
+                for row in range(self.automation_table.rowCount())
+                if self._automation_key_at_row(row) == selected_key
+            ),
+            0 if visible_records else -1,
+        )
+        if selected_row >= 0:
+            self.automation_table.setCurrentCell(selected_row, 2)
+        self.automation_table.verticalScrollBar().setValue(scroll_position)
+
+        due_count = sum(record["state_key"] == "due" for record in records)
+        active_count = sum(
+            record["state_key"] in {"pending", "running", "canceling", "recovery"}
+            for record in records
+        )
+        blocked_count = sum(
+            record["state_key"] in {"blocked", "review", "recovery"}
+            for record in records
+        )
+        self.automation_metric_candidates.setText(str(len(records)))
+        self.automation_metric_due.setText(str(due_count))
+        self.automation_metric_active.setText(str(active_count))
+        self.automation_metric_blocked.setText(str(blocked_count))
+        if not records:
+            self.automation_empty_hint.setText(
+                "Todavía no hay candidatas. Ve a Tablas y activa "
+                "la estrella de cada tabla que Keeper podrá recrear."
+            )
+            self.automation_empty_hint.show()
+        elif not visible_records:
+            self.automation_empty_hint.setText(
+                "No hay candidatas que coincidan con los filtros actuales."
+            )
+            self.automation_empty_hint.show()
+        else:
+            self.automation_empty_hint.hide()
+        self.automation_subtitle.setText(
+            "{} candidata(s) en {} conexión(es) · políticas independientes por DSN".format(
+                len(records),
+                len(candidate_dsns),
+            )
+        )
+        available_dsns = {
+            source_dsn
+            for source_dsn in candidate_dsns
+            if self.runtime.dsn_is_available(source_dsn)
+        }
+        if candidates and not available_dsns:
+            banner_state = "blocked"
+            state_text = "CONEXIONES NO DISPONIBLES"
+            detail = (
+                "Ningún DSN candidato está disponible. Los trabajos permanecerán "
+                "bloqueados y no usarán otra conexión."
+            )
+        elif not policy.enabled:
+            banner_state = "paused"
+            state_text = "AUTOMATIZACIÓN PAUSADA"
+            detail = (
+                "Las estrellas y sus reglas se conservan; no se agregarán "
+                "trabajos nuevos."
+            )
+        elif any_window_open:
+            banner_state = "active"
+            state_text = "AUTOMATIZACIÓN ACTIVA"
+            detail = (
+                "Keeper evalúa y ejecuta mientras la aplicación permanezca "
+                "abierta o minimizada en la bandeja."
+            )
+        else:
+            banner_state = "waiting"
+            state_text = "ESPERANDO VENTANA DE MANTENIMIENTO"
+            detail = "Las condiciones vencidas permanecen listas sin entrar todavía en la cola."
+        self.automation_policy_banner.setProperty("state", banner_state)
+        self.automation_policy_banner.style().unpolish(self.automation_policy_banner)
+        self.automation_policy_banner.style().polish(self.automation_policy_banner)
+        self.automation_policy_state.setText(state_text)
+        self.automation_policy_detail.setText(detail)
+        if any(not value.maintenance_window_enabled for value in profile_policies):
+            window_text = "PERFILES\nCON VENTANA PROPIA"
+        elif any_window_open:
+            window_text = "VENTANA ABIERTA\nEN AL MENOS UN DSN"
+        else:
+            window_text = "PRÓXIMA VENTANA\n{}".format(
+                next_profile_window.strftime("%d/%m/%Y %H:%M")
+                if next_profile_window is not None
+                else "NO DISPONIBLE"
+            )
+        self.automation_next_window.setText(window_text)
+        self.automation_toggle_button.setText(
+            "Pausar" if policy.enabled else "Activar"
+        )
+        self.automation_evaluate_button.setEnabled(
+            policy.enabled
+            and bool(available_dsns)
+            and not self._catalog_sync_in_progress
+        )
+        self.automation_evaluate_button.setToolTip(
+            "Evaluar ahora los perfiles y candidatas disponibles"
+        )
+        self._automation_selection_changed()
+
+    def _automation_key_at_row(self, row: int) -> tuple[str, str]:
+        if row < 0 or row >= self.automation_table.rowCount():
+            return ("", "")
+        item = self.automation_table.item(row, 2)
+        if item is None:
+            return ("", "")
+        return (
+            str(item.data(_AUTOMATION_DSN_ROLE) or ""),
+            self._qualified_table_name(item),
+        )
+
+    def _automation_table_name_at_row(self, row: int) -> str:
+        return self._automation_key_at_row(row)[1]
+
+    def _selected_automation_key(self) -> tuple[str, str]:
+        if not hasattr(self, "automation_table"):
+            return ("", "")
+        return self._automation_key_at_row(self.automation_table.currentRow())
+
+    def _selected_automation_table_name(self) -> str:
+        return self._selected_automation_key()[1]
+
+    def _automation_selection_changed(self) -> None:
+        selected = bool(self._selected_automation_table_name())
+        self.automation_edit_button.setEnabled(selected)
+        self.automation_open_button.setEnabled(selected)
+        target = self._selected_automation_action_target()
+        self.automation_open_button.setText(
+            {
+                "queue": "Abrir en Cola",
+                "history": "Ver en Historial",
+            }.get(target, "Abrir en Tablas")
+        )
+
+    def _selected_automation_action_target(self) -> str:
+        row = self.automation_table.currentRow()
+        if row < 0:
+            return ""
+        item = self.automation_table.item(row, 2)
+        return str(item.data(_AUTOMATION_TARGET_ROLE) or "table") if item else ""
+
+    def _automation_table_double_clicked(self, row: int, column: int) -> None:
+        source_dsn, table_name = self._automation_key_at_row(row)
+        candidate = self._automatic_candidate_for(table_name, source_dsn)
+        if candidate is not None:
+            self._edit_automatic_candidate_record(
+                table_name,
+                self._catalog_entry_for_automatic_candidate(candidate),
+                source_dsn=source_dsn,
+            )
+
+    def _edit_selected_automation_candidate(self) -> None:
+        source_dsn, table_name = self._selected_automation_key()
+        candidate = self._automatic_candidate_for(table_name, source_dsn)
+        if candidate is None:
+            return
+        self._edit_automatic_candidate_record(
+            table_name,
+            self._catalog_entry_for_automatic_candidate(candidate),
+            source_dsn=source_dsn,
+        )
+
+    def _open_selected_automation_context(self) -> None:
+        source_dsn, table_name = self._selected_automation_key()
+        target = self._selected_automation_action_target()
+        if not table_name:
+            return
+        if target == "queue":
+            self._navigate(1)
+            for row in range(self.queue_table.rowCount()):
+                dsn_item = self.queue_table.item(row, 2)
+                item = self.queue_table.item(row, 3)
+                if (
+                    item
+                    and dsn_item
+                    and item.text().casefold() == table_name.casefold()
+                    and dsn_item.text().casefold() == source_dsn.casefold()
+                ):
+                    self.queue_table.setCurrentCell(row, 3)
+                    self.queue_table.scrollToItem(item)
+                    break
+            return
+        if target == "history":
+            self.history_filter_table.setText(table_name)
+            dsn_index = self.history_filter_dsn.findData(source_dsn)
+            if dsn_index >= 0:
+                self.history_filter_dsn.setCurrentIndex(dsn_index)
+            self._navigate(2)
+            return
+        self._open_selected_automation_table()
+
+    def _open_selected_automation_table(self) -> None:
+        source_dsn, table_name = self._selected_automation_key()
+        candidate = self._automatic_candidate_for(table_name, source_dsn)
+        if candidate is None:
+            return
+        entry = self._catalog_entry_for_automatic_candidate(candidate)
+        if entry is None:
+            self.statusBar().showMessage(
+                "La tabla no está disponible en el catálogo validado de este DSN",
+                6000,
+            )
+            return
+        counts = self.operation_queue.counts()
+        active_jobs = sum(
+            counts.get(state, 0) for state in ("pending", "running", "canceling")
+        )
+        active_dsn = self.runtime.settings.impala.dsn.strip()
+        if source_dsn.casefold() != active_dsn.casefold():
+            if self._busy or self._queue_workers or active_jobs:
+                self.statusBar().showMessage(
+                    "La tabla pertenece a {}. Espere a que termine la cola para cambiar la vista."
+                    .format(source_dsn),
+                    7000,
+                )
+                return
+            try:
+                self.runtime.select_impala_dsn(source_dsn)
+            except (OSError, TypeError, ValueError) as error:
+                QMessageBox.warning(self, "DSN no disponible", str(error))
+                return
+            self._populate_dsns()
+        self._active_owner = entry.owner
+        self._populate_owners(entry.owner)
+        self.search.clear()
+        self._navigate(0)
+        self._refresh_table()
+        for row in range(self.table.rowCount()):
+            if self._table_name_at_row(row).casefold() == table_name.casefold():
+                self.table.setCurrentCell(row, 1)
+                self.table.scrollToItem(self.table.item(row, 1))
+                break
+
+    def _toggle_automatic_recreation_policy(self) -> None:
+        policy = self.runtime.settings.automatic_recreation
+        previous = policy.enabled
+        policy.enabled = not previous
+        try:
+            self.runtime.update_settings(self.runtime.settings)
+        except (OSError, TypeError, ValueError) as error:
+            policy.enabled = previous
+            QMessageBox.warning(self, "Automatización", str(error))
+            return
+        self._append_terminal(
+            "SUCCESS",
+            "Automatización",
+            "Política global {} desde el centro".format(
+                "activada" if policy.enabled else "pausada"
+            ),
+        )
+        self._refresh_automatic_policy_button()
+        self._refresh_table()
+        self._refresh_automation_center()
+        if policy.enabled:
+            self._evaluate_due_automatic_recreations(datetime.now())
+
+    def _evaluate_automation_from_center(self) -> None:
+        policy = self.runtime.settings.automatic_recreation
+        if not policy.enabled:
+            self.statusBar().showMessage(
+                "Active la política para evaluar y encolar candidatas", 5000
+            )
+            return
+        windows = [
+            automatic_maintenance_window(
+                self.runtime.settings.automation_for_dsn(dsn), datetime.now()
+            )
+            for dsn in {
+                candidate.dsn for candidate in policy.candidates
+            }
+        ]
+        queued = self._evaluate_due_automatic_recreations(datetime.now())
+        self._refresh_automation_center()
+        if queued:
+            self.statusBar().showMessage(
+                "{} recreación(es) automática(s) agregada(s) a la cola".format(
+                    queued
+                ),
+                6000,
+            )
+        elif windows and not any(window.open for window in windows):
+            next_open = min(
+                (
+                    window.next_open
+                    for window in windows
+                    if window.next_open is not None
+                ),
+                default=None,
+            )
+            self.statusBar().showMessage(
+                "Fuera de las ventanas por DSN{}".format(
+                    " · próxima {}".format(next_open.strftime("%d/%m %H:%M"))
+                    if next_open is not None
+                    else ""
+                ),
+                6000,
+            )
+        else:
+            self.statusBar().showMessage(
+                "Evaluación completa: no hay candidatas nuevas para encolar", 5000
+            )
+
     @staticmethod
     def _is_selection_checked(item: Optional[QTableWidgetItem]) -> bool:
         return bool(item and item.data(Qt.ItemDataRole.UserRole))
@@ -2399,6 +3960,11 @@ class MainWindow(QMainWindow):
         menu = QMenu(self.table)
         copy_action = menu.addAction("Copiar identificador completo")
         entry = self._entries_by_name.get(table_name)
+        automatic_action = menu.addAction(
+            "Editar recreación automática…"
+            if self._automatic_candidate_for(table_name) is not None
+            else "Marcar con estrella automática…"
+        )
         resolve_action = None
         if entry is not None and entry.local_state == "conflict":
             menu.addSeparator()
@@ -2406,6 +3972,8 @@ class MainWindow(QMainWindow):
         selected = menu.exec(self.table.viewport().mapToGlobal(position))
         if selected is copy_action:
             self._copy_table_name(row)
+        elif selected is automatic_action:
+            self._edit_automatic_candidate(row)
         elif resolve_action is not None and selected is resolve_action:
             self._resolve_conflict(table_name)
 
@@ -2438,6 +4006,12 @@ class MainWindow(QMainWindow):
         self.table.setUpdatesEnabled(False)
         self.table.setSortingEnabled(False)
         self.table.setRowCount(len(entries))
+        active_dsn_key = self.runtime.settings.impala.dsn.strip().casefold()
+        automatic_candidates = {
+            candidate.table_name.casefold(): candidate
+            for candidate in self.runtime.settings.automatic_recreation.candidates
+            if candidate.dsn.casefold() == active_dsn_key
+        }
         for row, entry in enumerate(entries):
             check = SortableTableItem("", 0)
             check.setFlags(
@@ -2493,6 +4067,16 @@ class MainWindow(QMainWindow):
                 if column in {2, 3, 4, 5, 6, 7, 8}:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 self.table.setItem(row, column, item)
+            star = SortableTableItem()
+            star.setFlags(
+                Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+            )
+            self._set_automatic_star(
+                star,
+                entry,
+                automatic_candidates.get(entry.table_name.casefold()),
+            )
+            self.table.setItem(row, self.AUTOMATIC_COLUMN, star)
             self._color_row(row, risk.key, entry.local_state)
         self.table.setSortingEnabled(sorting_enabled)
         if sorting_enabled and sort_column >= 0:
@@ -2512,7 +4096,9 @@ class MainWindow(QMainWindow):
         self._update_metrics(entries)
         self._selection_changed()
         self._update_inspector(active_row)
-        pending = self.runtime.catalog.pending_changes()
+        pending = self.runtime.catalog.pending_changes(
+            self.runtime.settings.impala.dsn
+        )
         if pending:
             conflicts = sum(1 for change in pending if change["state"] == "conflict")
             text = "{} cambio(s) local(es)".format(len(pending))
@@ -2582,6 +4168,9 @@ class MainWindow(QMainWindow):
         )
 
     def _row_clicked(self, row: int, column: int) -> None:
+        if column == self.AUTOMATIC_COLUMN:
+            self._edit_automatic_candidate(row)
+            return
         if column != 0:
             return
         item = self.table.item(row, 0)
@@ -2704,12 +4293,19 @@ class MainWindow(QMainWindow):
             action = "Actualizar estadísticas; no requiere recreación por edad."
         else:
             action = "Sin intervención. Continuar vigilancia automática."
+        automatic_candidate = self._automatic_candidate_for(entry.table_name)
+        if automatic_candidate is not None:
+            action += "\nAutomática: {}.".format(
+                self._automatic_candidate_summary(automatic_candidate)
+            )
         self.inspector_action.setText(action)
         self.resolve_conflict_button.setVisible(entry.local_state == "conflict")
         self.age_gauge.set_age(entry.age_days)
 
     def _show_pending_changes(self) -> None:
-        pending = self.runtime.catalog.pending_changes()
+        pending = self.runtime.catalog.pending_changes(
+            self.runtime.settings.impala.dsn
+        )
         if not pending:
             self.statusBar().showMessage("No hay cambios locales pendientes", 3500)
             return
@@ -2758,7 +4354,9 @@ class MainWindow(QMainWindow):
         pending = next(
             (
                 change
-                for change in self.runtime.catalog.pending_changes()
+                for change in self.runtime.catalog.pending_changes(
+                    self.runtime.settings.impala.dsn
+                )
                 if change.get("table_name") == table_name
                 and change.get("state") == "conflict"
             ),
@@ -2790,10 +4388,14 @@ class MainWindow(QMainWindow):
         dialog.addButton(QMessageBox.StandardButton.Cancel)
         dialog.exec()
         if dialog.clickedButton() is use_impala:
-            self.runtime.catalog.confirm_local_change(table_name)
+            self.runtime.catalog.confirm_local_change(
+                table_name, self.runtime.settings.impala.dsn
+            )
             message = "Ajuste local descartado; se usa el dato de la carga central"
         elif dialog.clickedButton() is keep_local:
-            self.runtime.catalog.keep_local_change(table_name)
+            self.runtime.catalog.keep_local_change(
+                table_name, self.runtime.settings.impala.dsn
+            )
             message = "Cambio local conservado hasta una carga central posterior"
         else:
             return
@@ -2835,9 +4437,16 @@ class MainWindow(QMainWindow):
 
     def _open_recreate(self) -> None:
         entries = self._selected_entries()
+        profile = self.runtime.settings.profile_for_dsn(
+            self.runtime.settings.impala.dsn
+        )
         dialog = RecreateDialog(
             entries,
-            self.runtime.settings.max_parallel_recreations,
+            (
+                profile.max_parallel_recreations
+                if profile is not None
+                else self.runtime.settings.max_parallel_recreations
+            ),
             self,
         )
         if dialog.exec() == QDialog.DialogCode.Accepted:
@@ -2872,21 +4481,35 @@ class MainWindow(QMainWindow):
         if not entries:
             return
         options = dict(options or {})
+        source_dsn = self.runtime.settings.impala.dsn.strip()
+        if not source_dsn:
+            QMessageBox.warning(
+                self,
+                "Keeper · Conexión ODBC",
+                "Seleccione un DSN antes de agregar trabajos a la cola.",
+            )
+            return
+        options["_source_dsn"] = source_dsn
+        options["_temporary_database"] = (
+            self.runtime.impala_settings_for_dsn(source_dsn).temporary_database
+        )
         recoveries = {
             str(recovery.get("table_name") or "").casefold(): recovery
-            for recovery in self.runtime.pending_recoveries()
+            for recovery in self.runtime.pending_recoveries(source_dsn=source_dsn)
         }
-        active_recoveries = set(self._recovery_table_names)
+        active_recoveries = set(self._recovery_table_keys)
         active_blocked = [
             entry.table_name
             for entry in entries
-            if entry.table_name.casefold() in active_recoveries
+            if (source_dsn.casefold(), entry.table_name.casefold())
+            in active_recoveries
         ]
         if active_blocked:
             entries = [
                 entry
                 for entry in entries
-                if entry.table_name.casefold() not in active_recoveries
+                if (source_dsn.casefold(), entry.table_name.casefold())
+                not in active_recoveries
             ]
             self._append_terminal(
                 "WARNING",
@@ -2969,7 +4592,12 @@ class MainWindow(QMainWindow):
                     }
         if not entries:
             return
-        queued = self.operation_queue.enqueue(operation, entries, options)
+        queued = self.operation_queue.enqueue(
+            operation,
+            entries,
+            options,
+            source_dsn=source_dsn,
+        )
         if not queued.items:
             QMessageBox.information(
                 self,
@@ -3000,7 +4628,7 @@ class MainWindow(QMainWindow):
         )
 
     def _dispatch_queue(self) -> None:
-        if self._busy or not self.runtime.settings.impala_ready:
+        if self._busy:
             self._update_queue_progress()
             return
         available = self.operation_queue.take_available(
@@ -3011,6 +4639,8 @@ class MainWindow(QMainWindow):
                 "stats": self.runtime.settings.max_parallel_stats,
                 "light": self.runtime.settings.max_parallel_light_operations,
             },
+            self.runtime.queue_limits_by_dsn(),
+            self.runtime.dispatchable_dsns(),
         )
         for item in available:
             cancellation = CancellationToken()
@@ -3022,6 +4652,7 @@ class MainWindow(QMainWindow):
                     queued_item.options,
                     event_sink=self.bridge.engine_event.emit,
                     cancellation_token=token,
+                    source_dsn=queued_item.source_dsn,
                 )
             )
             worker.signals.result.connect(
@@ -3039,9 +4670,31 @@ class MainWindow(QMainWindow):
             self.thread_pool.start(worker)
         self._refresh_queue()
         self._update_queue_progress()
+        self._refresh_automation_center()
+
+    def _observe_durable_queue(self) -> None:
+        """Refresh durable state while Keeper remains open or in the tray."""
+
+        if self.pages.currentIndex() == 1:
+            self._refresh_queue()
+            self._update_queue_progress()
+        elif self.pages.currentIndex() == 5:
+            self._refresh_automation_center()
+        self._update_execution_footer()
 
     def _queue_succeeded(self, queue_id: str, job_id: str) -> None:
-        item = self.operation_queue.mark_succeeded(queue_id, job_id)
+        try:
+            item = self.operation_queue.mark_succeeded(queue_id, job_id)
+        except (KeyError, ValueError) as error:
+            self._append_terminal(
+                "ERROR",
+                "Cola durable",
+                "El trabajo {} terminó después de perder su lease: {}".format(
+                    queue_id[:8], error
+                ),
+            )
+            return
+        self._complete_automatic_queue_item(item)
         self._append_terminal(
             "SUCCESS",
             item.entry.table_name,
@@ -3055,10 +4708,25 @@ class MainWindow(QMainWindow):
         self.refresh_views()
 
     def _queue_failed(self, queue_id: str, trace: str) -> None:
-        before = self.operation_queue.item(queue_id)
+        try:
+            before = self.operation_queue.item(queue_id)
+        except KeyError:
+            return
         summary = technical_summary(trace)
+        if (
+            before.worker_id != self.operation_queue.worker_id
+            or before.status not in {"running", "canceling"}
+        ):
+            self._append_terminal(
+                "ERROR",
+                "Cola durable",
+                "El trabajo {} falló después de perder su lease; el journal "
+                "conserva la recuperación".format(queue_id[:8]),
+            )
+            return
         if before.status == "canceling":
             item = self.operation_queue.mark_canceled(queue_id, summary)
+            self._complete_automatic_queue_item(item)
             message = "Ejecución cancelada en un punto seguro"
             if item.operation == "recreate":
                 message += "; la copia parcial queda recuperable y no reemplaza la original"
@@ -3073,6 +4741,7 @@ class MainWindow(QMainWindow):
             self.refresh_views()
             return
         item = self.operation_queue.mark_failed(queue_id, summary, before.job_id)
+        self._complete_automatic_queue_item(item)
         failure = operation_failure_message(
             summary,
             operation=item.operation,
@@ -3129,6 +4798,7 @@ class MainWindow(QMainWindow):
                 "Cola pausada; los trabajos que ya están ejecutándose continuarán",
             )
         self._refresh_queue()
+        self._refresh_automation_center()
 
     def _selected_queue_ids(self) -> List[str]:
         identifiers = []
@@ -3140,16 +4810,27 @@ class MainWindow(QMainWindow):
 
     def _cancel_selected_pending(self) -> None:
         identifiers = self._selected_queue_ids()
-        before = {
-            item.queue_id: item.status for item in self.operation_queue.snapshot()
+        before_items = {
+            item.queue_id: item for item in self.operation_queue.snapshot()
         }
         active = self.operation_queue.request_cancel(identifiers)
+        automatic_cycles_closed = False
+        for queue_id in identifiers:
+            item = before_items.get(queue_id)
+            if item is not None and item.status == "pending":
+                automatic_cycles_closed = (
+                    self._complete_automatic_queue_item(
+                        item, outcome="canceled"
+                    )
+                    or automatic_cycles_closed
+                )
         for queue_id in active:
             token = self._queue_cancellations.get(queue_id)
             if token:
                 token.cancel()
         count = sum(
-            before.get(queue_id) in {"pending", "running"}
+            before_items.get(queue_id) is not None
+            and before_items[queue_id].status in {"pending", "running"}
             for queue_id in identifiers
         )
         self._append_terminal(
@@ -3161,6 +4842,9 @@ class MainWindow(QMainWindow):
         )
         self._refresh_queue()
         self._update_queue_progress()
+        self._refresh_automation_center()
+        if automatic_cycles_closed:
+            self._refresh_table()
 
     def _cancel_all_pending(self) -> None:
         cancellable = [
@@ -3169,6 +4853,15 @@ class MainWindow(QMainWindow):
             if item.status in {"pending", "running"}
         ]
         active = self.operation_queue.request_cancel()
+        automatic_cycles_closed = False
+        for item in cancellable:
+            if item.status == "pending":
+                automatic_cycles_closed = (
+                    self._complete_automatic_queue_item(
+                        item, outcome="canceled"
+                    )
+                    or automatic_cycles_closed
+                )
         for queue_id in active:
             token = self._queue_cancellations.get(queue_id)
             if token:
@@ -3182,6 +4875,9 @@ class MainWindow(QMainWindow):
         )
         self._refresh_queue()
         self._update_queue_progress()
+        self._refresh_automation_center()
+        if automatic_cycles_closed:
+            self._refresh_table()
 
     def _retry_failed_queue_items(self) -> None:
         selected = self._selected_queue_ids()
@@ -3196,6 +4892,7 @@ class MainWindow(QMainWindow):
                 ),
             )
         self._refresh_queue()
+        self._refresh_automation_center()
         self._dispatch_queue()
 
     def _refresh_queue(self) -> None:
@@ -3246,6 +4943,7 @@ class MainWindow(QMainWindow):
             values = (
                 item.queue_id[:8].upper(),
                 operation_labels.get(item.operation, item.operation),
+                item.source_dsn,
                 item.entry.table_name,
                 status_labels.get(item.status, item.status),
                 item.stage_label,
@@ -3258,6 +4956,7 @@ class MainWindow(QMainWindow):
             sort_values = (
                 item.queue_id.casefold(),
                 operation_labels.get(item.operation, item.operation).casefold(),
+                item.source_dsn.casefold(),
                 item.entry.table_name.casefold(),
                 status_order.get(item.status, 99),
                 item.stage_label.casefold(),
@@ -3269,9 +4968,9 @@ class MainWindow(QMainWindow):
                 cell = SortableTableItem(value, sort_value)
                 if column == 0:
                     cell.setData(Qt.ItemDataRole.UserRole, item.queue_id)
-                if column in {0, 1, 3, 5, 6}:
+                if column in {0, 1, 2, 4, 6, 7}:
                     cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                if column == 3:
+                if column == 4:
                     cell.setForeground(
                         QBrush(QColor(status_colors.get(item.status, "#475569")))
                     )
@@ -3294,7 +4993,7 @@ class MainWindow(QMainWindow):
                 counts.get("failed", 0),
             )
             if items
-            else "Sin trabajos en esta sesión"
+            else "Sin trabajos registrados"
         )
         paused = self.operation_queue.paused
         self.queue_state_label.setText("PAUSADA" if paused else "ACTIVA")
@@ -3524,7 +5223,6 @@ class MainWindow(QMainWindow):
             self.recovery_button.setEnabled(
                 not self._busy
                 and not self._queue_workers
-                and self.runtime.settings.impala_ready
                 and bool(self.runtime.pending_recoveries())
             )
         self._update_execution_footer()
@@ -3610,8 +5308,13 @@ class MainWindow(QMainWindow):
         if self._busy or self._queue_workers or not recoveries:
             return
         self._last_recovery_attempt_at = datetime.now()
-        self._recovery_table_names = {
-            str(recovery.get("table_name") or "").casefold()
+        self._recovery_table_keys = {
+            (
+                str((recovery.get("request") or {}).get("source_dsn") or "")
+                .strip()
+                .casefold(),
+                str(recovery.get("table_name") or "").casefold(),
+            )
             for recovery in recoveries
         }
         self._active_operation = "recreate"
@@ -3638,10 +5341,21 @@ class MainWindow(QMainWindow):
         self.thread_pool.start(worker)
 
     def _finish_recovery_worker(self, worker: FunctionWorker) -> None:
-        self._recovery_table_names.clear()
+        self._recovery_table_keys.clear()
         self._finish_worker(worker)
 
     def _recovery_completed(self, results: List[BatchResult]) -> None:
+        automatic_cycles_closed = False
+        for result in results:
+            automatic_cycles_closed = (
+                self._complete_automatic_recreation_cycle(
+                    result.table_name,
+                    source_dsn=result.source_dsn,
+                    outcome="succeeded" if result.succeeded else "failed",
+                    job_id=result.job_id,
+                )
+                or automatic_cycles_closed
+            )
         succeeded = sum(1 for result in results if result.succeeded)
         failed = len(results) - succeeded
         self._append_terminal(
@@ -3660,6 +5374,9 @@ class MainWindow(QMainWindow):
                 QSystemTrayIcon.MessageIcon.Warning,
                 12000,
             )
+        if automatic_cycles_closed:
+            self._refresh_table()
+        self._refresh_automation_center()
 
     def _start_backup_cleanup(self) -> None:
         backups = self.runtime.expired_backups()
@@ -3701,6 +5418,8 @@ class MainWindow(QMainWindow):
         owner: Optional[str] = None,
         *,
         manual: bool = False,
+        source_dsn: str = "",
+        background: bool = False,
     ) -> None:
         if self._busy:
             return
@@ -3710,25 +5429,43 @@ class MainWindow(QMainWindow):
             )
             return
         selected_owner = (owner or self._active_owner).strip()
-        if not selected_owner:
+        selected_dsn = str(
+            source_dsn or self.runtime.settings.impala.dsn
+        ).strip()
+        if not selected_owner or not selected_dsn:
             return
         self._sync_owner = selected_owner
+        self._sync_dsn = selected_dsn
         self._sync_is_manual = manual
-        self._last_sync_attempt_at = datetime.now()
+        self._sync_updates_active_view = not background
+        selected_profile = self.runtime.settings.profile_for_dsn(selected_dsn)
+        attempted_at = (
+            datetime.now(
+                timezone_for_name(selected_profile.timezone_name)
+            ).replace(tzinfo=None)
+            if selected_profile is not None
+            else datetime.now()
+        )
+        self._automatic_sync_attempts[
+            (selected_dsn.casefold(), selected_owner.casefold())
+        ] = attempted_at
+        if selected_dsn.casefold() == self.runtime.settings.impala.dsn.casefold():
+            self._last_sync_attempt_at = attempted_at
         self._catalog_sync_in_progress = True
         self._active_operation = "catalog_sync"
         self.execution_timeline.set_operation("catalog_sync")
         self._set_busy(True)
         # Replace the catalog immediately with an explicit activity state. This
         # prevents a blank/old table from looking like a validated DSN result.
-        self._show_catalog_syncing_state(selected_owner, reset=True)
+        if self._sync_updates_active_view:
+            self._show_catalog_syncing_state(selected_owner, reset=True)
         self._refresh_mode_status()
         self._refresh_last_refresh()
         self._append_terminal(
             "INFO",
             "Catálogo",
             "Consultando usuario {} mediante DSN {}".format(
-                selected_owner, self.runtime.settings.impala.dsn
+                selected_owner, selected_dsn
             ),
         )
         worker = FunctionWorker(
@@ -3737,6 +5474,7 @@ class MainWindow(QMainWindow):
                 progress_sink=lambda current, label: self.bridge.timeline_progress.emit(
                     "catalog_sync", current, label
                 ),
+                source_dsn=selected_dsn,
             )
         )
         worker.signals.result.connect(self._catalog_refreshed)
@@ -3747,7 +5485,9 @@ class MainWindow(QMainWindow):
 
     def _catalog_refreshed(self, count: int) -> None:
         self._catalog_sync_in_progress = False
-        refresh = self.runtime.catalog.last_refresh(self._sync_owner) or {}
+        refresh = self.runtime.catalog.last_refresh(
+            self._sync_owner, self._sync_dsn
+        ) or {}
         status = refresh.get("status")
         if status == "unchanged":
             self._append_terminal(
@@ -3782,7 +5522,9 @@ class MainWindow(QMainWindow):
             )
         conflicts = [
             change
-            for change in self.runtime.catalog.pending_changes()
+            for change in self.runtime.catalog.pending_changes(
+                self._sync_dsn
+            )
             if change["state"] == "conflict"
         ]
         if conflicts and status in {"advanced", "initialized"}:
@@ -3799,21 +5541,28 @@ class MainWindow(QMainWindow):
                     QSystemTrayIcon.MessageIcon.Warning,
                     12000,
                 )
-        self._active_owner = self._sync_owner
-        self._populate_owners(self._active_owner)
+        if self._sync_updates_active_view:
+            self._active_owner = self._sync_owner
+            self._populate_owners(self._active_owner)
         self._sync_is_manual = False
         self.refresh_views()
-        # Threshold reminders react to the fresh snapshot immediately instead
-        # of waiting for the next 30-second scheduler tick.
-        self._evaluate_due_reminders(datetime.now())
+        # Automation and threshold reminders react to the fresh snapshot
+        # immediately instead of waiting for the next scheduler tick.
+        now = datetime.now()
+        self._evaluate_due_automatic_recreations(now)
+        self._evaluate_due_reminders(now)
 
     def _catalog_failed(self, trace: str) -> None:
         self._catalog_sync_in_progress = False
         if self.execution_timeline.operation == "catalog_sync":
             self.execution_timeline.mark_failed()
-        refresh = self.runtime.catalog.last_refresh(self._sync_owner) or {}
+        refresh = self.runtime.catalog.last_refresh(
+            self._sync_owner, self._sync_dsn
+        ) or {}
         raw_error = str(refresh.get("last_error") or technical_summary(trace))
-        local_count = self.runtime.catalog.count(self._sync_owner)
+        local_count = self.runtime.catalog.count(
+            self._sync_owner, self._sync_dsn
+        )
         failure = catalog_failure_message(
             raw_error,
             local_count=local_count,
@@ -3824,7 +5573,7 @@ class MainWindow(QMainWindow):
             "Catálogo",
             "Usuario {} · DSN {} · {}".format(
                 self._sync_owner,
-                self.runtime.settings.impala.dsn,
+                self._sync_dsn,
                 technical_summary(trace),
             ),
         )
@@ -3891,7 +5640,6 @@ class MainWindow(QMainWindow):
         if hasattr(self, "recovery_button"):
             self.recovery_button.setEnabled(
                 not busy
-                and self.runtime.settings.impala_ready
                 and bool(self.runtime.pending_recoveries())
             )
         self._update_live_indicator()
@@ -3927,6 +5675,7 @@ class MainWindow(QMainWindow):
         timeline_key = str(details.get("timeline_key") or "")
         bound = self.operation_queue.bind_event(
             event.table or "",
+            str(details.get("source_dsn") or ""),
             event.job_id or "",
             int(details.get("stage_current") or 0),
             int(details.get("stage_total") or 0),
@@ -3935,6 +5684,8 @@ class MainWindow(QMainWindow):
         )
         if bound is not None:
             self._refresh_queue()
+            if self.pages.currentIndex() == 5:
+                self._automation_refresh_timer.start()
         stage_current = int(details.get("stage_current") or 0)
         stage_total = int(details.get("stage_total") or 0)
         selected_queue_ids = set(self._selected_queue_ids())
@@ -4333,8 +6084,6 @@ class MainWindow(QMainWindow):
         self.recovery_button.setEnabled(
             not self._busy and not self._queue_workers and pending_recoveries > 0
         )
-        if not self.runtime.settings.impala_ready:
-            self.recovery_button.setEnabled(False)
         self._visible_history_jobs = jobs
         self._history_job_ids = [job["id"] for job in jobs]
         sort_column = self.history_table.horizontalHeader().sortIndicatorSection()
@@ -4362,6 +6111,7 @@ class MainWindow(QMainWindow):
                 self._short_datetime(job["created_at"]),
                 job.get("actor_user") or "—",
                 job.get("computer_name") or "—",
+                job.get("source_dsn") or "DSN no registrado",
                 labels.get(job["operation"], job["operation"]),
                 job["table_name"],
                 {
@@ -4381,6 +6131,7 @@ class MainWindow(QMainWindow):
                 str(job["created_at"] or ""),
                 str(job.get("actor_user") or "").casefold(),
                 str(job.get("computer_name") or "").casefold(),
+                str(job.get("source_dsn") or "").casefold(),
                 labels.get(job["operation"], job["operation"]).casefold(),
                 str(job["table_name"] or "").casefold(),
                 status_order.get(job["status"], 99),
@@ -4416,6 +6167,7 @@ class MainWindow(QMainWindow):
         for combo, column, placeholder in (
             (self.history_filter_user, "actor_user", "Todos los usuarios"),
             (self.history_filter_equipment, "computer_name", "Todos los equipos"),
+            (self.history_filter_dsn, "source_dsn", "Todas las conexiones"),
         ):
             current = str(combo.currentData() or "")
             values = self.runtime.journal.filter_values(column)
@@ -4434,6 +6186,7 @@ class MainWindow(QMainWindow):
             "computer_name": str(
                 self.history_filter_equipment.currentData() or ""
             ),
+            "source_dsn": str(self.history_filter_dsn.currentData() or ""),
             "operation": str(self.history_filter_operation.currentData() or ""),
             "status": str(self.history_filter_status.currentData() or ""),
             "table_query": self.history_filter_table.text().strip(),
@@ -4444,6 +6197,7 @@ class MainWindow(QMainWindow):
     def _clear_history_filters(self) -> None:
         self.history_filter_user.setCurrentIndex(0)
         self.history_filter_equipment.setCurrentIndex(0)
+        self.history_filter_dsn.setCurrentIndex(0)
         self.history_filter_operation.setCurrentIndex(0)
         self.history_filter_status.setCurrentIndex(0)
         self.history_filter_table.clear()
@@ -4787,7 +6541,9 @@ class MainWindow(QMainWindow):
             if rule.rule_id in active_ids:
                 rule.last_notified_slot = ""
         try:
-            self.runtime.settings_store.save(self.runtime.settings)
+            self.runtime.settings = self.runtime.settings_store.save_user_settings(
+                self.runtime.settings
+            )
         except (OSError, TypeError, ValueError) as error:
             settings.snoozed_until = previous_snooze
             settings.muted_until_date = previous_mute
@@ -4818,7 +6574,9 @@ class MainWindow(QMainWindow):
         settings.muted_until_date = datetime.now().date().isoformat()
         settings.snoozed_until = ""
         try:
-            self.runtime.settings_store.save(self.runtime.settings)
+            self.runtime.settings = self.runtime.settings_store.save_user_settings(
+                self.runtime.settings
+            )
         except (OSError, TypeError, ValueError) as error:
             settings.snoozed_until = previous_snooze
             settings.muted_until_date = previous_mute
@@ -4985,13 +6743,15 @@ class MainWindow(QMainWindow):
         self._open_settings_dialog(reminders_only=True)
 
     def _open_settings_dialog(self, reminders_only: bool) -> None:
-        previous_temporary_database = (
-            self.runtime.settings.impala.temporary_database.strip()
-            or DEFAULT_TEMPORARY_DATABASE
-        )
         dialog = SettingsDialog(
             self.runtime.settings,
-            available_dsns=self.runtime.impala_dsns,
+            available_dsns=sorted(
+                {
+                    *self.runtime.impala_dsns,
+                    *(profile.dsn for profile in self.runtime.settings.dsn_profiles),
+                },
+                key=str.casefold,
+            ),
             catalog_test_callback=self.runtime.test_catalog_source,
             catalog_owner=self._active_owner,
             reminders_only=reminders_only,
@@ -4999,21 +6759,45 @@ class MainWindow(QMainWindow):
         )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
+        previous_start_with_windows = self.runtime.settings.start_with_windows
+        startup_changed = (
+            dialog.settings.start_with_windows != previous_start_with_windows
+        )
+        if startup_changed:
+            try:
+                configure_windows_startup(dialog.settings.start_with_windows)
+            except (OSError, RuntimeError) as error:
+                QMessageBox.critical(
+                    self,
+                    "Inicio con Windows",
+                    "No se pudo actualizar el inicio automático.\n\n{}".format(
+                        error
+                    ),
+                )
+                return
+        requested_dsn = dialog.settings.impala.dsn.strip()
+        previous_profile = self.runtime.settings.profile_for_dsn(requested_dsn)
+        previous_temporary_database = (
+            previous_profile.temporary_database.strip()
+            if previous_profile is not None
+            else DEFAULT_TEMPORARY_DATABASE
+        ) or DEFAULT_TEMPORARY_DATABASE
         requested_temporary_database = (
             dialog.settings.impala.temporary_database.strip()
             or DEFAULT_TEMPORARY_DATABASE
         )
-        counts = self.operation_queue.counts()
-        active_jobs = (
-            counts.get("pending", 0)
-            + counts.get("running", 0)
-            + counts.get("canceling", 0)
-        )
         if (
             requested_temporary_database != previous_temporary_database
-            and (self._busy or self._queue_workers or active_jobs)
+            and any(
+                item.source_dsn.casefold() == requested_dsn.casefold()
+                and item.status in {"pending", "running", "canceling"}
+                for item in self.operation_queue.snapshot()
+            )
         ):
             dialog.settings.impala.temporary_database = previous_temporary_database
+            requested_profile = dialog.settings.profile_for_dsn(requested_dsn)
+            if requested_profile is not None:
+                requested_profile.temporary_database = previous_temporary_database
             QMessageBox.information(
                 self,
                 "Zona temporal sin cambios",
@@ -5023,6 +6807,11 @@ class MainWindow(QMainWindow):
         try:
             self.runtime.update_settings(dialog.settings)
         except Exception as error:
+            if startup_changed:
+                try:
+                    configure_windows_startup(previous_start_with_windows)
+                except (OSError, RuntimeError):
+                    pass
             QMessageBox.critical(self, "Configuración", str(error))
             return
         self._populate_owners(self._active_owner)
@@ -5033,7 +6822,9 @@ class MainWindow(QMainWindow):
         self._dispatch_queue()
 
     def _start_scheduler(self) -> None:
-        refresh = self.runtime.catalog.last_refresh(self._active_owner)
+        refresh = self.runtime.catalog.last_refresh(
+            self._active_owner, self.runtime.settings.impala.dsn
+        )
         checked_dsn = str((refresh or {}).get("checked_dsn") or "").strip()
         active_dsn = self.runtime.settings.impala.dsn.strip()
         if (
@@ -5041,7 +6832,15 @@ class MainWindow(QMainWindow):
             and refresh.get("checked_at")
             and checked_dsn.casefold() == active_dsn.casefold()
         ):
-            self._last_sync_attempt_at = local_datetime(refresh["checked_at"])
+            active_profile = self.runtime.settings.profile_for_dsn(active_dsn)
+            self._last_sync_attempt_at = timezone_datetime(
+                refresh["checked_at"],
+                (
+                    active_profile.timezone_name
+                    if active_profile is not None
+                    else "America/Bogota"
+                ),
+            )
         self.scheduler = QTimer(self)
         self.scheduler.setInterval(30_000)
         self.scheduler.timeout.connect(self._scheduled_tick)
@@ -5061,7 +6860,6 @@ class MainWindow(QMainWindow):
         )
         if (
             self.runtime.settings.automatic_recovery
-            and self.runtime.settings.impala_ready
             and not self._busy
             and not self._queue_workers
             and recovery_due
@@ -5075,7 +6873,6 @@ class MainWindow(QMainWindow):
         )
         if (
             self.runtime.settings.automatic_backup_cleanup
-            and self.runtime.settings.impala_ready
             and not self._busy
             and not self._queue_workers
             and cleanup_due
@@ -5083,16 +6880,35 @@ class MainWindow(QMainWindow):
         ):
             self._start_backup_cleanup()
             return
-        refresh = self.runtime.catalog.last_refresh(self._active_owner)
+        refresh = self.runtime.catalog.last_refresh(
+            self._active_owner, self.runtime.settings.impala.dsn
+        )
         checked_dsn = str((refresh or {}).get("checked_dsn") or "").strip()
         active_dsn = self.runtime.settings.impala.dsn.strip()
         if checked_dsn.casefold() != active_dsn.casefold():
             refresh = None
         needs_refresh = catalog_refresh_due(
-            now,
-            self.runtime.settings.refresh_times,
+            (
+                datetime.now(
+                    timezone_for_name(
+                        self.runtime.settings.profile_for_dsn(active_dsn).timezone_name
+                    )
+                ).replace(tzinfo=None)
+                if self.runtime.settings.profile_for_dsn(active_dsn) is not None
+                else now
+            ),
+            (
+                self.runtime.settings.profile_for_dsn(active_dsn).refresh_times
+                if self.runtime.settings.profile_for_dsn(active_dsn) is not None
+                else self.runtime.settings.refresh_times
+            ),
             refresh.get("loaded_at") if refresh else None,
             self._last_sync_attempt_at,
+            timezone_name=(
+                self.runtime.settings.profile_for_dsn(active_dsn).timezone_name
+                if self.runtime.settings.profile_for_dsn(active_dsn) is not None
+                else "America/Bogota"
+            ),
         )
         if (
             self.runtime.settings.impala_ready
@@ -5102,7 +6918,290 @@ class MainWindow(QMainWindow):
         ):
             self.refresh_catalog(self._active_owner)
             return
+        automatic_scope = self._next_due_automatic_catalog_scope(now)
+        if (
+            automatic_scope is not None
+            and not self._busy
+            and not self._queue_workers
+        ):
+            source_dsn, owner = automatic_scope
+            updates_active_view = (
+                source_dsn.casefold()
+                == self.runtime.settings.impala.dsn.strip().casefold()
+                and owner.casefold() == self._active_owner.casefold()
+            )
+            self.refresh_catalog(
+                owner,
+                source_dsn=source_dsn,
+                background=not updates_active_view,
+            )
+            return
+        if self._evaluate_due_automatic_recreations(now):
+            return
         self._evaluate_due_reminders(now)
+
+    def _next_due_automatic_catalog_scope(
+        self, now: datetime
+    ) -> Optional[tuple[str, str]]:
+        policy = self.runtime.settings.automatic_recreation
+        if not policy.enabled:
+            return None
+        scopes_by_key: Dict[tuple[str, str], tuple[str, str]] = {}
+        for candidate in policy.candidates:
+            source_dsn = candidate.dsn.strip()
+            owner = candidate.owner.strip()
+            if source_dsn and owner:
+                scopes_by_key.setdefault(
+                    (source_dsn.casefold(), owner.casefold()),
+                    (source_dsn, owner),
+                )
+        scopes = sorted(
+            scopes_by_key.values(),
+            key=lambda value: (value[0].casefold(), value[1].casefold()),
+        )
+        for source_dsn, owner in scopes:
+            profile = self.runtime.settings.profile_for_dsn(source_dsn)
+            if profile is None or not profile.enabled or not profile.scheduler_enabled:
+                continue
+            if not self.runtime.dsn_is_available(source_dsn):
+                continue
+            refresh = self.runtime.catalog.last_refresh(owner, source_dsn) or {}
+            key = (source_dsn.casefold(), owner.casefold())
+            last_attempt = self._automatic_sync_attempts.get(key)
+            if last_attempt is None and refresh.get("checked_at"):
+                try:
+                    last_attempt = timezone_datetime(
+                        str(refresh["checked_at"]), profile.timezone_name
+                    )
+                except (TypeError, ValueError):
+                    last_attempt = None
+            if catalog_refresh_due(
+                datetime.now(timezone_for_name(profile.timezone_name)).replace(
+                    tzinfo=None
+                ),
+                profile.refresh_times,
+                str(refresh.get("loaded_at") or "") or None,
+                last_attempt,
+                timezone_name=profile.timezone_name,
+            ):
+                return source_dsn, owner
+        return None
+
+    def _evaluate_due_automatic_recreations(self, now: datetime) -> int:
+        policy = self.runtime.settings.automatic_recreation
+        if self._catalog_sync_in_progress:
+            return 0
+
+        candidate_dsns_by_key: Dict[str, str] = {}
+        for candidate in policy.candidates:
+            source_dsn = candidate.dsn.strip()
+            if source_dsn:
+                candidate_dsns_by_key.setdefault(source_dsn.casefold(), source_dsn)
+        candidate_dsns = sorted(candidate_dsns_by_key.values(), key=str.casefold)
+        entries_by_key: Dict[tuple[str, str], CatalogEntry] = {}
+        for source_dsn in candidate_dsns:
+            try:
+                for owner in self.runtime.catalog.owners(source_dsn):
+                    for entry in self.runtime.catalog.list_for_owner(
+                        owner, source_dsn
+                    ):
+                        entries_by_key[
+                            (source_dsn.casefold(), entry.table_name.casefold())
+                        ] = entry
+            except (InvalidIdentifierError, OSError, ValueError) as error:
+                self._append_terminal(
+                    "ERROR",
+                    "Automatización",
+                    "No fue posible evaluar el DSN {}: {}".format(
+                        source_dsn, error
+                    ),
+                )
+
+        decisions: Dict[tuple[str, str], AutomaticRecreationDecision] = {}
+        due_entries_by_dsn: Dict[str, List[CatalogEntry]] = {}
+        settings_changed = False
+        active_recoveries = set(self._recovery_table_keys)
+        pending_recoveries = {
+            (
+                str((recovery.get("request") or {}).get("source_dsn") or "")
+                .strip()
+                .casefold(),
+                str(recovery.get("table_name") or "").casefold(),
+            )
+            for recovery in self.runtime.pending_recoveries()
+        }
+        ambiguous_recovery_tables = {
+            table_name for source_dsn, table_name in pending_recoveries if not source_dsn
+        }
+        active_queued_recreations = {
+            (item.source_dsn.casefold(), item.entry.table_name.casefold())
+            for item in self.operation_queue.snapshot()
+            if item.operation == "recreate"
+            and item.status in {"pending", "running", "canceling"}
+        }
+        for candidate in policy.candidates:
+            candidate_key = (
+                candidate.dsn.casefold(),
+                candidate.table_name.casefold(),
+            )
+            entry = entries_by_key.get(candidate_key)
+            if entry is None:
+                continue
+            if candidate.owner != entry.owner:
+                candidate.owner = entry.owner
+                settings_changed = True
+            effective_policy = self.runtime.settings.automation_for_dsn(
+                candidate.dsn
+            )
+            profile = self.runtime.settings.profile_for_dsn(candidate.dsn)
+            profile_now = (
+                datetime.now(timezone_for_name(profile.timezone_name)).replace(
+                    tzinfo=None
+                )
+                if profile is not None
+                else now
+            )
+            maintenance_window = automatic_maintenance_window(
+                effective_policy, profile_now
+            )
+            decision = automatic_recreation_decision(
+                candidate,
+                entry,
+                effective_policy.threshold_days,
+                profile_now.date(),
+            )
+            if decision.rearm:
+                candidate.last_enqueued_slot = ""
+                candidate.last_outcome = ""
+                candidate.last_outcome_at = ""
+                candidate.last_job_id = ""
+                settings_changed = True
+            if not decision.due:
+                continue
+            if not effective_policy.enabled or not maintenance_window.open:
+                continue
+            if entry.local_state == "conflict":
+                continue
+            if (
+                candidate_key in active_recoveries
+                or candidate_key in active_queued_recreations
+                or candidate_key in pending_recoveries
+                or candidate_key[1] in ambiguous_recovery_tables
+            ):
+                # Existing queue/recovery state owns this table. Its completion
+                # callback will close the due cycle without racing the engine.
+                continue
+            if not self.runtime.dsn_is_available(candidate.dsn):
+                continue
+            decisions[candidate_key] = decision
+            due_entries_by_dsn.setdefault(candidate.dsn, []).append(entry)
+
+        queued_count = 0
+        queued_items: List[QueueItem] = []
+        for source_dsn, due_entries in due_entries_by_dsn.items():
+            try:
+                if not self.runtime.try_acquire_automation_leadership(source_dsn):
+                    continue
+            except Exception as error:
+                self._append_terminal(
+                    "WARNING",
+                    "Coordinación",
+                    "El DSN {} no pudo adjudicar un planificador: {}".format(
+                        source_dsn, error
+                    ),
+                )
+                continue
+            profile_settings = self.runtime.impala_settings_for_dsn(source_dsn)
+            source_profile = self.runtime.settings.profile_for_dsn(source_dsn)
+            queued_at = (
+                datetime.now(
+                    timezone_for_name(source_profile.timezone_name)
+                ).replace(tzinfo=None)
+                if source_profile is not None
+                else now
+            )
+            queued = self.operation_queue.enqueue(
+                "recreate",
+                due_entries,
+                {
+                    "copy_mode": "auto",
+                    "quality_level": "strict",
+                    "compute_stats_after": False,
+                    "_automatic_recreation": True,
+                    "_automatic_dsn": source_dsn,
+                    "_source_dsn": source_dsn,
+                    "_temporary_database": (
+                        profile_settings.temporary_database
+                    ),
+                    "_automatic_slots": {
+                        table_key: decision.slot
+                        for (dsn_key, table_key), decision in decisions.items()
+                        if dsn_key == source_dsn.casefold()
+                    },
+                },
+                source_dsn=source_dsn,
+            )
+            for item in queued.items:
+                key = (item.source_dsn.casefold(), item.entry.table_name.casefold())
+                decision = decisions[key]
+                candidate = self._automatic_candidate_for(
+                    item.entry.table_name, item.source_dsn
+                )
+                if candidate is not None:
+                    candidate.last_enqueued_slot = "pending:" + decision.slot
+                    candidate.last_outcome = "queued"
+                    candidate.last_outcome_at = queued_at.isoformat(
+                        timespec="seconds"
+                    )
+                    candidate.last_job_id = ""
+                    settings_changed = True
+            queued_items.extend(queued.items)
+        queued_count = len(queued_items)
+
+        if settings_changed:
+            try:
+                self.runtime.settings = (
+                    self.runtime.settings_store.merge_automation_runtime(
+                        self.runtime.settings
+                    )
+                )
+            except (OSError, TypeError, ValueError) as error:
+                self._append_terminal(
+                    "ERROR",
+                    "Automatización",
+                    "No fue posible guardar el ciclo automático: {}".format(error),
+                )
+
+        if queued_count:
+            targets = [
+                {"dsn": item.source_dsn, "table": item.entry.table_name}
+                for item in queued_items
+            ]
+            self._progress_batch_id = queued_items[0].batch_id
+            self._append_terminal(
+                "INFO",
+                "Automatización",
+                "{} recreación(es) automática(s) agregada(s) a la cola".format(
+                    queued_count
+                ),
+                details={"targets": targets},
+            )
+            self._refresh_automatic_policy_button()
+            self._refresh_table()
+            self._refresh_queue()
+            self._dispatch_queue()
+            if self.tray.isVisible():
+                self.tray.showMessage(
+                    "Keeper · Recreación automática",
+                    "Se agregaron {} tabla(s) candidatas a la cola.".format(
+                        queued_count
+                    ),
+                    QSystemTrayIcon.MessageIcon.Information,
+                    8000,
+                )
+        if self.pages.currentIndex() == 5:
+            self._refresh_automation_center()
+        return queued_count
 
     def _evaluate_due_reminders(self, now: datetime) -> None:
         notifications = ReminderEvaluator(
@@ -5132,7 +7231,11 @@ class MainWindow(QMainWindow):
             self._append_terminal("WARNING", "Recordatorios", message)
         if notifications:
             try:
-                self.runtime.settings_store.save(self.runtime.settings)
+                self.runtime.settings = (
+                    self.runtime.settings_store.save_user_settings(
+                        self.runtime.settings
+                    )
+                )
             except (OSError, TypeError, ValueError) as error:
                 self._append_terminal(
                     "ERROR",
@@ -5152,7 +7255,7 @@ class MainWindow(QMainWindow):
         if self._terminal_expanded:
             self.showFullScreen()
         else:
-            self.showNormal()
+            self.showMaximized()
         self.raise_()
         self.activateWindow()
 

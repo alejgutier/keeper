@@ -51,6 +51,7 @@ class JobJournal:
                     id TEXT PRIMARY KEY,
                     operation TEXT NOT NULL,
                     table_name TEXT NOT NULL,
+                    source_dsn TEXT NOT NULL DEFAULT '',
                     actor_user TEXT NOT NULL DEFAULT '',
                     computer_name TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL,
@@ -126,6 +127,25 @@ class JobJournal:
                 connection.execute(
                     "ALTER TABLE jobs ADD COLUMN actor_user TEXT NOT NULL DEFAULT ''"
                 )
+            if "source_dsn" not in job_columns:
+                connection.execute(
+                    "ALTER TABLE jobs ADD COLUMN source_dsn TEXT NOT NULL DEFAULT ''"
+                )
+                legacy_rows = connection.execute(
+                    "SELECT id, request_json FROM jobs"
+                ).fetchall()
+                updates = []
+                for job_id, request_json in legacy_rows:
+                    try:
+                        request = json.loads(request_json)
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        continue
+                    source_dsn = str(request.get("source_dsn") or "").strip()
+                    if source_dsn:
+                        updates.append((source_dsn, job_id))
+                connection.executemany(
+                    "UPDATE jobs SET source_dsn=? WHERE id=?", updates
+                )
             if "computer_name" not in job_columns:
                 connection.execute(
                     "ALTER TABLE jobs ADD COLUMN computer_name TEXT NOT NULL DEFAULT ''"
@@ -145,9 +165,10 @@ class JobJournal:
                         for row in rows
                     ),
                 )
+            connection.execute("DROP INDEX IF EXISTS idx_jobs_filters")
             connection.execute(
-                "CREATE INDEX IF NOT EXISTS idx_jobs_filters "
-                "ON jobs(actor_user, computer_name, operation, status, created_at)"
+                "CREATE INDEX idx_jobs_filters "
+                "ON jobs(source_dsn, actor_user, computer_name, operation, status, created_at)"
             )
 
     def start_job(
@@ -165,14 +186,15 @@ class JobJournal:
             connection.execute(
                 """
                 INSERT INTO jobs(
-                    id, operation, table_name, actor_user, computer_name,
+                    id, operation, table_name, source_dsn, actor_user, computer_name,
                     status, request_json, created_at, started_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     job_id,
                     operation.value,
                     table_name,
+                    str(request.get("source_dsn") or "").strip(),
                     actor_user,
                     computer_name,
                     JobStatus.RUNNING.value,
@@ -482,6 +504,76 @@ class JobJournal:
         value["request"] = json.loads(value.pop("request_json"))
         return value
 
+    def automatic_recreation_for_slot(
+        self,
+        table_name: str,
+        source_dsn: str,
+        schedule_slot: str,
+    ) -> Optional[dict[str, Any]]:
+        """Return durable proof that one automatic due cycle reached the engine."""
+        if not schedule_slot:
+            return None
+        with self._connect() as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute(
+                """
+                SELECT * FROM jobs
+                WHERE operation=? AND table_name=? COLLATE NOCASE
+                  AND source_dsn=? COLLATE NOCASE
+                ORDER BY created_at DESC LIMIT 50
+                """,
+                (Operation.RECREATE.value, table_name, source_dsn.strip()),
+            ).fetchall()
+        expected_dsn = source_dsn.strip().casefold()
+        for row in rows:
+            value = dict(row)
+            request = json.loads(value.pop("request_json"))
+            if request.get("request_source") != "automatic":
+                continue
+            if str(request.get("schedule_slot") or "") != schedule_slot:
+                continue
+            if str(request.get("source_dsn") or "").strip().casefold() != expected_dsn:
+                continue
+            value["request"] = request
+            return value
+        return None
+
+    def latest_automatic_recreations(
+        self,
+        source_dsn: str,
+        limit: int = 2000,
+    ) -> dict[str, dict[str, Any]]:
+        """Return the latest auditable automatic recreation for each table."""
+        with self._connect() as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute(
+                """
+                SELECT * FROM jobs
+                WHERE operation=? AND source_dsn=? COLLATE NOCASE
+                ORDER BY created_at DESC LIMIT ?
+                """,
+                (
+                    Operation.RECREATE.value,
+                    source_dsn.strip(),
+                    max(1, int(limit)),
+                ),
+            ).fetchall()
+        expected_dsn = source_dsn.strip().casefold()
+        latest: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            value = dict(row)
+            request = json.loads(value.pop("request_json"))
+            if request.get("request_source") != "automatic":
+                continue
+            if str(request.get("source_dsn") or "").strip().casefold() != expected_dsn:
+                continue
+            key = str(value.get("table_name") or "").casefold()
+            if not key or key in latest:
+                continue
+            value["request"] = request
+            latest[key] = value
+        return latest
+
     def expired_recreation_backups(
         self,
         now: Optional[str] = None,
@@ -491,7 +583,8 @@ class JobJournal:
             connection.row_factory = sqlite3.Row
             rows = connection.execute(
                 """
-                SELECT j.id, j.table_name, r.original_table, r.working_table,
+                SELECT j.id, j.table_name, j.request_json,
+                       r.original_table, r.working_table,
                        r.backup_table, r.quarantine_table, r.state,
                        r.retained_until
                 FROM jobs j
@@ -507,29 +600,53 @@ class JobJournal:
                     cutoff,
                 ),
             ).fetchall()
-        return [dict(row) for row in rows]
+        values = []
+        for row in rows:
+            value = dict(row)
+            value["request"] = json.loads(value.pop("request_json"))
+            values.append(value)
+        return values
 
-    def mark_running_as_interrupted(self) -> int:
+    def mark_running_as_interrupted(
+        self,
+        active_job_ids=(),
+        active_scopes=(),
+    ) -> int:
+        """Close only jobs that are not protected by a live queue lease."""
+
         finished_at = _now()
+        protected_ids = {str(value) for value in active_job_ids if str(value)}
+        protected_scopes = {
+            (str(dsn).casefold(), str(table).casefold())
+            for dsn, table in active_scopes
+        }
         with self._lock, self._connect() as connection:
             rows = connection.execute(
-                "SELECT id, started_at, duration_seconds FROM jobs WHERE status=?",
+                "SELECT id, source_dsn, table_name, started_at, duration_seconds "
+                "FROM jobs WHERE status=?",
                 (JobStatus.RUNNING.value,),
             ).fetchall()
+            interrupted = [
+                row
+                for row in rows
+                if row[0] not in protected_ids
+                and (str(row[1]).casefold(), str(row[2]).casefold())
+                not in protected_scopes
+            ]
             connection.executemany(
                 "UPDATE jobs SET status=?, finished_at=?, duration_seconds=? WHERE id=?",
                 (
                     (
                         JobStatus.INTERRUPTED.value,
                         finished_at,
-                        float(row[2] or 0.0)
-                        + _elapsed_seconds(row[1], finished_at),
+                        float(row[4] or 0.0)
+                        + _elapsed_seconds(row[3], finished_at),
                         row[0],
                     )
-                    for row in rows
+                    for row in interrupted
                 ),
             )
-            return len(rows)
+            return len(interrupted)
 
     def logs_for_job(self, job_id: str) -> list[dict[str, Any]]:
         with self._connect() as connection:
@@ -560,6 +677,7 @@ class JobJournal:
         computer_name: str = "",
         operation: str = "",
         status: str = "",
+        source_dsn: str = "",
         table_query: str = "",
         date_from: str = "",
         date_to: str = "",
@@ -578,6 +696,9 @@ class JobJournal:
         if status:
             filters.append("status=?")
             parameters.append(status)
+        if source_dsn:
+            filters.append("source_dsn=? COLLATE NOCASE")
+            parameters.append(source_dsn)
         if table_query:
             filters.append("table_name LIKE ? COLLATE NOCASE")
             parameters.append("%{}%".format(table_query))
@@ -594,7 +715,7 @@ class JobJournal:
         with self._connect() as connection:
             connection.row_factory = sqlite3.Row
             rows = connection.execute(
-                "SELECT id, operation, table_name, actor_user, computer_name, "
+                "SELECT id, operation, table_name, source_dsn, actor_user, computer_name, "
                 "status, created_at, started_at, finished_at, duration_seconds, error "
                 "FROM jobs{} ORDER BY created_at DESC LIMIT ?".format(where),
                 tuple(parameters),
@@ -602,7 +723,13 @@ class JobJournal:
         return [dict(row) for row in rows]
 
     def filter_values(self, column: str) -> tuple[str, ...]:
-        allowed = {"actor_user", "computer_name", "operation", "status"}
+        allowed = {
+            "source_dsn",
+            "actor_user",
+            "computer_name",
+            "operation",
+            "status",
+        }
         if column not in allowed:
             raise ValueError("Filtro de historial no permitido")
         with self._connect() as connection:

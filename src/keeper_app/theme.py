@@ -87,7 +87,7 @@ QPushButton[nav="true"] {
     background: transparent;
     border: none;
     border-radius: 8px;
-    min-height: 40px;
+    min-height: 36px;
     padding: 0 11px;
     text-align: left;
     font-weight: 650;
@@ -165,6 +165,79 @@ QPushButton[sidePrimary="true"]:disabled {
 }
 #PageTitle { font-size: 22px; font-weight: 800; color: #0B1824; }
 #PageSubtitle { color: #637381; font-size: 10px; }
+#Card {
+    background: #FFFFFF;
+    border: 1px solid #D0DADD;
+    border-radius: 10px;
+}
+#MetricValue {
+    color: #122633;
+    font-size: 22px;
+    font-weight: 900;
+}
+#MetricLabel {
+    color: #687985;
+    font-size: 8px;
+    font-weight: 850;
+    letter-spacing: 1px;
+}
+
+/* Automation control plane */
+#AutomationPolicyBanner {
+    background: #F5F8F8;
+    border: 1px solid #CCD8DC;
+    border-left: 4px solid #80919A;
+    border-radius: 10px;
+}
+#AutomationPolicyBanner[state="active"] {
+    background: #EAF8F3;
+    border-color: #8ACDB6;
+    border-left-color: #178A68;
+}
+#AutomationPolicyBanner[state="waiting"] {
+    background: #FFF8E8;
+    border-color: #E7C875;
+    border-left-color: #B87900;
+}
+#AutomationPolicyBanner[state="paused"] {
+    background: #F1F4F5;
+    border-color: #CBD4D8;
+    border-left-color: #7B8990;
+}
+#AutomationPolicyBanner[state="blocked"] {
+    background: #FFF0EF;
+    border-color: #E9B3AF;
+    border-left-color: #C43E38;
+}
+#AutomationPolicyState {
+    color: #172C38;
+    font-size: 11px;
+    font-weight: 900;
+    letter-spacing: 1px;
+}
+#AutomationPolicyDetail {
+    color: #526973;
+    font-size: 10px;
+}
+#AutomationNextWindow {
+    color: #294B58;
+    font-family: "Cascadia Mono", "Consolas";
+    font-size: 9px;
+    font-weight: 850;
+    padding-left: 14px;
+}
+#AutomationTable {
+    border: 1px solid #C8D5D9;
+    border-radius: 10px;
+}
+#AutomationEmptyHint {
+    color: #3F5B67;
+    background: #EAF6F8;
+    border: 1px dashed #8EC7D1;
+    border-radius: 8px;
+    padding: 9px 12px;
+    font-size: 10px;
+}
 
 /* The operational radar is Keeper's visual signature */
 #CommandDeck {

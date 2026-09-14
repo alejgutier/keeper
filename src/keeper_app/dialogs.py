@@ -36,6 +36,8 @@ from keeper_engine import CatalogEntry
 from .config import (
     DEFAULT_TEMPORARY_DATABASE,
     AppSettings,
+    AutomaticRecreationCandidate,
+    DsnOperationalProfile,
     ImpalaSettings,
     ReminderRule,
 )
@@ -228,6 +230,230 @@ class RiskWindowDialog(QDialog):
         return self.start_day.value(), self.end_day.value()
 
 
+class AutomaticRecreationPolicyDialog(QDialog):
+    def __init__(
+        self,
+        enabled: bool,
+        threshold_days: int,
+        candidate_count: int,
+        maintenance_window_enabled: bool,
+        maintenance_window_start: str,
+        maintenance_window_end: str,
+        maintenance_weekdays: Iterable[int],
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Recreación automática")
+        self.setMinimumWidth(590)
+        layout = QVBoxLayout(self)
+        explanation = QLabel(
+            "Keeper solo encolará las tablas marcadas con estrella. Antes de "
+            "recrear volverá a validar conexión, permisos, estructura y candados."
+        )
+        explanation.setWordWrap(True)
+        layout.addWidget(explanation)
+        self.enabled = QCheckBox("Activar recreaciones automáticas")
+        self.enabled.setChecked(enabled)
+        layout.addWidget(self.enabled)
+        form = QFormLayout()
+        self.threshold = _VisibleArrowSpinBox()
+        self.threshold.setRange(1, 9999)
+        self.threshold.setSuffix(" días")
+        self.threshold.setValue(threshold_days)
+        form.addRow("Umbral del DSN", self.threshold)
+        form.addRow("Tablas candidatas", QLabel(str(candidate_count)))
+        layout.addLayout(form)
+        self.maintenance_window = QCheckBox(
+            "Ejecutar solamente dentro de una ventana de mantenimiento"
+        )
+        self.maintenance_window.setChecked(maintenance_window_enabled)
+        layout.addWidget(self.maintenance_window)
+        window_form = QFormLayout()
+        self.maintenance_start = QTimeEdit()
+        self.maintenance_start.setDisplayFormat("HH:mm")
+        parsed_start = QTime.fromString(maintenance_window_start, "HH:mm")
+        self.maintenance_start.setTime(
+            parsed_start if parsed_start.isValid() else QTime(20, 0)
+        )
+        self.maintenance_end = QTimeEdit()
+        self.maintenance_end.setDisplayFormat("HH:mm")
+        parsed_end = QTime.fromString(maintenance_window_end, "HH:mm")
+        self.maintenance_end.setTime(
+            parsed_end if parsed_end.isValid() else QTime(5, 0)
+        )
+        window_form.addRow("Desde", self.maintenance_start)
+        window_form.addRow("Hasta", self.maintenance_end)
+        layout.addLayout(window_form)
+        weekday_row = QHBoxLayout()
+        configured_days = {int(value) for value in maintenance_weekdays}
+        self.maintenance_days = {}
+        for weekday, short_label in enumerate(("L", "M", "X", "J", "V", "S", "D")):
+            checkbox = QCheckBox(short_label)
+            checkbox.setChecked(weekday in configured_days)
+            checkbox.setToolTip(DAY_LABELS[weekday])
+            self.maintenance_days[weekday] = checkbox
+            weekday_row.addWidget(checkbox)
+        weekday_row.addStretch(1)
+        weekday_host = QWidget()
+        weekday_host.setLayout(weekday_row)
+        days_form = QFormLayout()
+        days_form.addRow("Días de inicio", weekday_host)
+        layout.addLayout(days_form)
+        window_note = QLabel(
+            "Si la hora final es anterior a la inicial, la ventana termina al día "
+            "siguiente. El día seleccionado corresponde al inicio de la ventana."
+        )
+        window_note.setObjectName("DialogHint")
+        window_note.setWordWrap(True)
+        layout.addWidget(window_note)
+        note = QLabel(
+            "El umbral de este perfil ODBC aplica a sus estrellas configuradas por edad. "
+            "Cada tabla también puede programarse para una fecha concreta."
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        self.maintenance_window.toggled.connect(self._update_window_fields)
+        self._update_window_fields()
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.button(QDialogButtonBox.StandardButton.Save).setText("Guardar")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Cancelar")
+        buttons.accepted.connect(self._validate_and_accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _update_window_fields(self) -> None:
+        enabled = self.maintenance_window.isChecked()
+        self.maintenance_start.setEnabled(enabled)
+        self.maintenance_end.setEnabled(enabled)
+        for checkbox in self.maintenance_days.values():
+            checkbox.setEnabled(enabled)
+
+    def _validate_and_accept(self) -> None:
+        if self.maintenance_window.isChecked() and not any(
+            checkbox.isChecked() for checkbox in self.maintenance_days.values()
+        ):
+            QMessageBox.warning(
+                self,
+                "Ventana de mantenimiento",
+                "Seleccione al menos un día para iniciar la ventana.",
+            )
+            return
+        self.accept()
+
+    def values(self) -> tuple[bool, int, bool, str, str, List[int]]:
+        return (
+            self.enabled.isChecked(),
+            self.threshold.value(),
+            self.maintenance_window.isChecked(),
+            self.maintenance_start.time().toString("HH:mm"),
+            self.maintenance_end.time().toString("HH:mm"),
+            [
+                weekday
+                for weekday, checkbox in self.maintenance_days.items()
+                if checkbox.isChecked()
+            ],
+        )
+
+
+class AutomaticRecreationCandidateDialog(QDialog):
+    def __init__(
+        self,
+        table_name: str,
+        threshold_days: int,
+        candidate: Optional[AutomaticRecreationCandidate] = None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(
+            "Editar recreación automática"
+            if candidate is not None
+            else "Programar recreación automática"
+        )
+        self.setMinimumWidth(560)
+        self._remove_requested = False
+        root = QVBoxLayout(self)
+        title = QLabel(table_name)
+        title.setWordWrap(True)
+        title.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        root.addWidget(title)
+        warning = QLabel(
+            "La estrella autoriza a Keeper a encolar esta tabla cuando se cumpla "
+            "la regla. La ejecución conservará todos los controles de seguridad. "
+            "Quitarla no cancela un trabajo que ya esté en la cola."
+        )
+        warning.setWordWrap(True)
+        root.addWidget(warning)
+        form = QFormLayout()
+        self.trigger = KeeperComboBox()
+        self.trigger.addItem(
+            "Umbral del perfil ODBC ({} días)".format(threshold_days), "threshold"
+        )
+        self.trigger.addItem("Fecha concreta", "date")
+        self.target_date = QDateEdit()
+        self.target_date.setCalendarPopup(True)
+        self.target_date.setDisplayFormat("dd/MM/yyyy")
+        minimum_date = QDate.currentDate()
+        if candidate is not None:
+            configured_date = QDate.fromString(candidate.target_date, "yyyy-MM-dd")
+            if configured_date.isValid() and configured_date < minimum_date:
+                minimum_date = configured_date
+        self.target_date.setMinimumDate(minimum_date)
+        self.target_date.setDate(QDate.currentDate())
+        if candidate is not None:
+            self.trigger.setCurrentIndex(
+                max(0, self.trigger.findData(candidate.trigger_type))
+            )
+            parsed = QDate.fromString(candidate.target_date, "yyyy-MM-dd")
+            if parsed.isValid():
+                self.target_date.setDate(parsed)
+        form.addRow("Ejecutar al alcanzar", self.trigger)
+        form.addRow("Fecha", self.target_date)
+        root.addLayout(form)
+        self.trigger.currentIndexChanged.connect(self._update_fields)
+        self._update_fields()
+
+        actions = QHBoxLayout()
+        if candidate is not None:
+            remove = QPushButton("Quitar estrella")
+            remove.setProperty("danger", True)
+            remove.clicked.connect(self._remove)
+            actions.addWidget(remove)
+        actions.addStretch(1)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.button(QDialogButtonBox.StandardButton.Save).setText("Guardar")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Cancelar")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        actions.addWidget(buttons)
+        root.addLayout(actions)
+
+    def _update_fields(self) -> None:
+        self.target_date.setEnabled(self.trigger.currentData() == "date")
+
+    def _remove(self) -> None:
+        self._remove_requested = True
+        self.accept()
+
+    @property
+    def remove_requested(self) -> bool:
+        return self._remove_requested
+
+    def values(self) -> tuple[str, str]:
+        trigger = str(self.trigger.currentData() or "threshold")
+        target_date = (
+            self.target_date.date().toString("yyyy-MM-dd")
+            if trigger == "date"
+            else ""
+        )
+        return trigger, target_date
+
+
 class ReminderRuleDialog(QDialog):
     def __init__(
         self,
@@ -358,7 +584,7 @@ class SettingsDialog(QDialog):
         self.setWindowTitle(
             "Recordatorios de Keeper" if reminders_only else "Configuración de Keeper"
         )
-        self.resize(760, 570 if reminders_only else 640)
+        self.resize(820, 570 if reminders_only else 790)
         self._settings = deepcopy(settings)
         self._catalog_test_callback = catalog_test_callback
         self._catalog_owner = catalog_owner.strip() or settings.default_owner
@@ -371,6 +597,7 @@ class SettingsDialog(QDialog):
         )
         self._risk_window_start_day = settings.risk_window_start_day
         self._reminder_rules = deepcopy(settings.reminders.rules)
+        self._profile_source_dsn = settings.impala.dsn.strip()
         root = QVBoxLayout(self)
         self.tabs = QTabWidget()
         root.addWidget(self.tabs)
@@ -412,6 +639,14 @@ class SettingsDialog(QDialog):
         )
         self.tray = QCheckBox("Mantener Keeper en ejecución al cerrar la ventana")
         self.tray.setChecked(settings.minimize_to_tray)
+        self.start_with_windows = QCheckBox(
+            "Iniciar Keeper al iniciar sesión en Windows"
+        )
+        self.start_with_windows.setChecked(settings.start_with_windows)
+        self.start_with_windows.setToolTip(
+            "Se registra únicamente para su usuario y se abre minimizado en la "
+            "bandeja. No instala servicios ni requiere permisos de administrador."
+        )
         self.automatic_recovery = QCheckBox(
             "Reanudar automáticamente recreaciones interrumpidas"
         )
@@ -434,6 +669,7 @@ class SettingsDialog(QDialog):
         form.addRow("Segunda actualización", self.refresh_time_2)
         form.addRow("Retención tras validar", self.backup_retention)
         form.addRow("", self.tray)
+        form.addRow("", self.start_with_windows)
         form.addRow("", self.automatic_recovery)
         form.addRow("", self.automatic_backup_cleanup)
         self.tabs.addTab(general, "General")
@@ -483,8 +719,83 @@ class SettingsDialog(QDialog):
         self.catalog_test_status.setProperty("tone", "neutral")
         self.catalog_test_status.setWordWrap(True)
         self.timeout = QSpinBox()
-        self.timeout.setRange(5, 300)
+        self.timeout.setRange(5, 3600)
         self.timeout.setValue(settings.impala.connection_timeout_seconds)
+        active_profile = settings.profile_for_dsn(settings.impala.dsn)
+        if active_profile is None:
+            active_profile = DsnOperationalProfile(
+                dsn=settings.impala.dsn or "perfil",
+                source_table=settings.impala.source_table,
+                temporary_database=settings.impala.temporary_database,
+                connection_timeout_seconds=settings.impala.connection_timeout_seconds,
+                refresh_times=list(settings.refresh_times),
+                threshold_days=settings.automatic_recreation.threshold_days,
+                maintenance_window_enabled=(
+                    settings.automatic_recreation.maintenance_window_enabled
+                ),
+                maintenance_window_start=(
+                    settings.automatic_recreation.maintenance_window_start
+                ),
+                maintenance_window_end=(
+                    settings.automatic_recreation.maintenance_window_end
+                ),
+                maintenance_weekdays=list(
+                    settings.automatic_recreation.maintenance_weekdays
+                ),
+                max_parallel_jobs=settings.max_parallel_jobs,
+                max_parallel_recreations=settings.max_parallel_recreations,
+                max_parallel_stats=settings.max_parallel_stats,
+                max_parallel_light_operations=settings.max_parallel_light_operations,
+            )
+        self.profile_enabled = QCheckBox("Perfil habilitado para ejecutar trabajos")
+        self.profile_enabled.setChecked(active_profile.enabled)
+        self.profile_scheduler = QCheckBox(
+            "Este perfil puede liderar recreaciones automáticas"
+        )
+        self.profile_scheduler.setChecked(active_profile.scheduler_enabled)
+        self.profile_timezone = QLineEdit(active_profile.timezone_name)
+        self.profile_timezone.setPlaceholderText("America/Bogota")
+        self.profile_threshold = QSpinBox()
+        self.profile_threshold.setRange(1, 9999)
+        self.profile_threshold.setSuffix(" días")
+        self.profile_threshold.setValue(active_profile.threshold_days)
+        profile_times = list(active_profile.refresh_times[:2])
+        while len(profile_times) < 2:
+            profile_times.append(("10:00", "15:00")[len(profile_times)])
+        self.profile_refresh_1 = QTimeEdit()
+        self.profile_refresh_1.setDisplayFormat("HH:mm")
+        self.profile_refresh_1.setTime(QTime.fromString(profile_times[0], "HH:mm"))
+        self.profile_refresh_2 = QTimeEdit()
+        self.profile_refresh_2.setDisplayFormat("HH:mm")
+        self.profile_refresh_2.setTime(QTime.fromString(profile_times[1], "HH:mm"))
+        self.profile_window = QCheckBox("Restringir a ventana de mantenimiento")
+        self.profile_window.setChecked(active_profile.maintenance_window_enabled)
+        self.profile_window_start = QTimeEdit()
+        self.profile_window_start.setDisplayFormat("HH:mm")
+        self.profile_window_start.setTime(
+            QTime.fromString(active_profile.maintenance_window_start, "HH:mm")
+        )
+        self.profile_window_end = QTimeEdit()
+        self.profile_window_end.setDisplayFormat("HH:mm")
+        self.profile_window_end.setTime(
+            QTime.fromString(active_profile.maintenance_window_end, "HH:mm")
+        )
+        self.profile_parallel = QSpinBox()
+        self.profile_parallel.setRange(1, 4)
+        self.profile_parallel.setValue(active_profile.max_parallel_jobs)
+        self.profile_parallel_recreate = QSpinBox()
+        self.profile_parallel_recreate.setRange(1, 4)
+        self.profile_parallel_recreate.setValue(
+            active_profile.max_parallel_recreations
+        )
+        self.profile_parallel_stats = QSpinBox()
+        self.profile_parallel_stats.setRange(1, 4)
+        self.profile_parallel_stats.setValue(active_profile.max_parallel_stats)
+        self.profile_parallel_light = QSpinBox()
+        self.profile_parallel_light.setRange(1, 4)
+        self.profile_parallel_light.setValue(
+            active_profile.max_parallel_light_operations
+        )
         warning = QLabel(
             "Keeper usa la identidad configurada en el DSN. Cambiar el usuario visible "
             "solo filtra el catálogo y no suplanta credenciales."
@@ -496,8 +807,27 @@ class SettingsDialog(QDialog):
         impala_form.addRow("", self.catalog_test_status)
         impala_form.addRow("Zona temporal", self.temporary_database)
         impala_form.addRow("Timeout (segundos)", self.timeout)
+        impala_form.addRow("Zona horaria", self.profile_timezone)
+        impala_form.addRow("Actualización 1", self.profile_refresh_1)
+        impala_form.addRow("Actualización 2", self.profile_refresh_2)
+        impala_form.addRow("Umbral automático", self.profile_threshold)
+        profile_window_row = QWidget()
+        profile_window_layout = QHBoxLayout(profile_window_row)
+        profile_window_layout.setContentsMargins(0, 0, 0, 0)
+        profile_window_layout.addWidget(self.profile_window_start)
+        profile_window_layout.addWidget(QLabel("a"))
+        profile_window_layout.addWidget(self.profile_window_end)
+        impala_form.addRow("Ventana", profile_window_row)
+        impala_form.addRow("Máximo simultáneo", self.profile_parallel)
+        impala_form.addRow("Recreaciones simultáneas", self.profile_parallel_recreate)
+        impala_form.addRow("Estadísticas simultáneas", self.profile_parallel_stats)
+        impala_form.addRow("Operaciones livianas", self.profile_parallel_light)
+        impala_form.addRow("", self.profile_enabled)
+        impala_form.addRow("", self.profile_scheduler)
+        impala_form.addRow("", self.profile_window)
         impala_form.addRow(warning)
         self.dsn.currentTextChanged.connect(self._invalidate_catalog_test)
+        self.dsn.currentIndexChanged.connect(self._load_dsn_profile)
         self.source_table.textChanged.connect(self._invalidate_catalog_test)
         self.tabs.addTab(impala, "Impala")
 
@@ -676,6 +1006,67 @@ class SettingsDialog(QDialog):
             self.source_table.text().strip().casefold(),
         )
 
+    def _load_dsn_profile(self, *_args) -> None:
+        dsn = self.dsn.currentText().strip()
+        profile = self._settings.profile_for_dsn(dsn)
+        if profile is None:
+            profile = DsnOperationalProfile(
+                dsn=dsn or "perfil",
+                source_table=self._settings.impala.source_table,
+                temporary_database=self._settings.impala.temporary_database,
+                connection_timeout_seconds=(
+                    self._settings.impala.connection_timeout_seconds
+                ),
+                refresh_times=list(self._settings.refresh_times),
+                threshold_days=self._settings.automatic_recreation.threshold_days,
+                maintenance_window_enabled=(
+                    self._settings.automatic_recreation.maintenance_window_enabled
+                ),
+                maintenance_window_start=(
+                    self._settings.automatic_recreation.maintenance_window_start
+                ),
+                maintenance_window_end=(
+                    self._settings.automatic_recreation.maintenance_window_end
+                ),
+                maintenance_weekdays=list(
+                    self._settings.automatic_recreation.maintenance_weekdays
+                ),
+                max_parallel_jobs=self._settings.max_parallel_jobs,
+                max_parallel_recreations=(
+                    self._settings.max_parallel_recreations
+                ),
+                max_parallel_stats=self._settings.max_parallel_stats,
+                max_parallel_light_operations=(
+                    self._settings.max_parallel_light_operations
+                ),
+            )
+        self._profile_source_dsn = dsn
+        self.source_table.setText(profile.source_table)
+        self.temporary_database.setText(profile.temporary_database)
+        self.timeout.setValue(profile.connection_timeout_seconds)
+        self.profile_enabled.setChecked(profile.enabled)
+        self.profile_scheduler.setChecked(profile.scheduler_enabled)
+        self.profile_timezone.setText(profile.timezone_name)
+        self.profile_threshold.setValue(profile.threshold_days)
+        times = list(profile.refresh_times[:2])
+        while len(times) < 2:
+            times.append(("10:00", "15:00")[len(times)])
+        self.profile_refresh_1.setTime(QTime.fromString(times[0], "HH:mm"))
+        self.profile_refresh_2.setTime(QTime.fromString(times[1], "HH:mm"))
+        self.profile_window.setChecked(profile.maintenance_window_enabled)
+        self.profile_window_start.setTime(
+            QTime.fromString(profile.maintenance_window_start, "HH:mm")
+        )
+        self.profile_window_end.setTime(
+            QTime.fromString(profile.maintenance_window_end, "HH:mm")
+        )
+        self.profile_parallel.setValue(profile.max_parallel_jobs)
+        self.profile_parallel_recreate.setValue(profile.max_parallel_recreations)
+        self.profile_parallel_stats.setValue(profile.max_parallel_stats)
+        self.profile_parallel_light.setValue(
+            profile.max_parallel_light_operations
+        )
+
     def _set_catalog_notice_tone(self, tone: str) -> None:
         self.catalog_test_status.setProperty("tone", tone)
         self.catalog_test_status.style().unpolish(self.catalog_test_status)
@@ -827,17 +1218,41 @@ class SettingsDialog(QDialog):
             ]
         )
         value.minimize_to_tray = self.tray.isChecked()
+        value.start_with_windows = self.start_with_windows.isChecked()
         value.automatic_recovery = self.automatic_recovery.isChecked()
         value.automatic_backup_cleanup = self.automatic_backup_cleanup.isChecked()
         value.backup_retention_hours = self.backup_retention.value()
-        value.impala.enabled = True
-        value.impala.dsn = self.dsn.currentText().strip()
-        value.impala.source_table = self.source_table.text().strip()
-        value.impala.temporary_database = self.temporary_database.text()
-        value.impala.connection_timeout_seconds = self.timeout.value()
+        selected_dsn = self.dsn.currentText().strip()
+        profile = value.profile_for_dsn(selected_dsn, create=True)
+        assert profile is not None
+        profile.enabled = self.profile_enabled.isChecked()
+        profile.scheduler_enabled = self.profile_scheduler.isChecked()
+        profile.source_table = self.source_table.text().strip()
+        profile.temporary_database = self.temporary_database.text()
+        profile.connection_timeout_seconds = self.timeout.value()
+        profile.timezone_name = self.profile_timezone.text().strip()
+        profile.refresh_times = sorted(
+            [
+                self.profile_refresh_1.time().toString("HH:mm"),
+                self.profile_refresh_2.time().toString("HH:mm"),
+            ]
+        )
+        profile.threshold_days = self.profile_threshold.value()
+        profile.maintenance_window_enabled = self.profile_window.isChecked()
+        profile.maintenance_window_start = (
+            self.profile_window_start.time().toString("HH:mm")
+        )
+        profile.maintenance_window_end = (
+            self.profile_window_end.time().toString("HH:mm")
+        )
+        profile.max_parallel_jobs = self.profile_parallel.value()
+        profile.max_parallel_recreations = self.profile_parallel_recreate.value()
+        profile.max_parallel_stats = self.profile_parallel_stats.value()
+        profile.max_parallel_light_operations = self.profile_parallel_light.value()
+        value.impala = profile.impala_settings()
         value.reminders.enabled = self.reminders_enabled.isChecked()
         value.reminders.rules = deepcopy(self._reminder_rules)
-        if not value.impala.dsn:
+        if not selected_dsn:
             QMessageBox.warning(self, "Configuración", "Debe indicar el DSN de Impala.")
             return
         if not value.impala.source_table:

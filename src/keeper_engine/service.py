@@ -21,7 +21,13 @@ from .errors import (
 )
 from .cancellation import CancellationToken
 from .executor import QueryExecutor
-from .identifiers import quote_identifier, quote_principal, sql_literal, validate_identifier
+from .identifiers import (
+    quote_identifier,
+    quote_principal,
+    sql_literal,
+    sql_typed_literal,
+    validate_identifier,
+)
 from .journal import JobJournal
 from .local_catalog import LocalCatalogStore
 from .metadata import ImpalaMetadataReader
@@ -106,6 +112,9 @@ class RecreateRequest:
     backup_retention_hours: int = 0
     copy_mode: RecreateMode = RecreateMode.AUTO
     estimated_size_gb: float = 0.0
+    request_source: str = "manual"
+    schedule_slot: str = ""
+    source_dsn: str = ""
 
 
 @dataclass(frozen=True)
@@ -120,6 +129,7 @@ class RecreateAssets:
 class PurgeRequest:
     table: QualifiedTable
     confirmation: str
+    source_dsn: str = ""
 
 
 @dataclass(frozen=True)
@@ -127,6 +137,7 @@ class StatsRequest:
     table: QualifiedTable
     mode: StatsMode = StatsMode.FULL
     partitions: tuple[PartitionSpec, ...] = ()
+    source_dsn: str = ""
 
 
 @dataclass(frozen=True)
@@ -134,6 +145,7 @@ class OwnerChangeRequest:
     table: QualifiedTable
     new_owner: str
     owner_kind: OwnerKind = OwnerKind.USER
+    source_dsn: str = ""
 
 
 class MaintenanceEngine:
@@ -163,6 +175,7 @@ class MaintenanceEngine:
         actor_user: str = "",
         computer_name: str = "",
         cancellation_token: Optional[CancellationToken] = None,
+        source_dsn: str = "",
     ) -> None:
         self.executor = executor
         self.metadata_reader = metadata_reader or ImpalaMetadataReader(executor)
@@ -174,6 +187,7 @@ class MaintenanceEngine:
         self.event_sink = event_sink or (lambda event: None)
         self.actor_user = actor_user
         self.computer_name = computer_name
+        self.source_dsn = source_dsn.strip()
         self.cancellation_token = cancellation_token or CancellationToken()
         self._job_timelines: dict[str, str] = {}
         self._critical_phase = False
@@ -1408,6 +1422,7 @@ class MaintenanceEngine:
                             "current" if request.compute_stats_after else "missing"
                         ),
                     },
+                    source_dsn=request.source_dsn or self.source_dsn,
                 )
             self._emit(
                 job_id,
@@ -1434,6 +1449,7 @@ class MaintenanceEngine:
                     "age_days": 0,
                     "stats_state": "current" if request.compute_stats_after else "missing",
                 },
+                source_dsn=request.source_dsn or self.source_dsn,
             )
         self._emit(
             job_id,
@@ -1466,6 +1482,9 @@ class MaintenanceEngine:
                 value.get("copy_mode", RecreateMode.AUTO.value)
             ),
             estimated_size_gb=float(value.get("estimated_size_gb", 0.0)),
+            request_source=str(value.get("request_source", "manual")),
+            schedule_slot=str(value.get("schedule_slot", "")),
+            source_dsn=str(value.get("source_dsn", "")),
         )
 
     def purge(self, request: PurgeRequest) -> str:
@@ -1514,6 +1533,7 @@ class MaintenanceEngine:
                 request.table.display,
                 Operation.PURGE.value,
                 {},
+                source_dsn=request.source_dsn or self.source_dsn,
             )
         return job_id
 
@@ -1585,6 +1605,7 @@ class MaintenanceEngine:
                 request.table.display,
                 Operation.COMPUTE_STATS.value,
                 {"stats_state": "current"},
+                source_dsn=request.source_dsn or self.source_dsn,
             )
         return job_id
 
@@ -1635,6 +1656,7 @@ class MaintenanceEngine:
                 request.table.display,
                 Operation.CHANGE_OWNER.value,
                 {"owner": request.new_owner},
+                source_dsn=request.source_dsn or self.source_dsn,
             )
         return job_id
 
@@ -1695,11 +1717,12 @@ class MaintenanceEngine:
         predicates = []
         for column in metadata.partition_columns:
             value = supplied[column.name.casefold()]
-            partition_values.append("{}={}".format(column.sql, sql_literal(value)))
+            literal = sql_typed_literal(value, column.data_type)
+            partition_values.append("{}={}".format(column.sql, literal))
             predicates.append(
                 "{} IS NULL".format(column.sql)
                 if value is None
-                else "{}={}".format(column.sql, sql_literal(value))
+                else "{}={}".format(column.sql, literal)
             )
         data_columns = ", ".join(column.sql for column in metadata.data_columns)
         return (
@@ -1761,17 +1784,27 @@ class MaintenanceEngine:
         if not request.partitions:
             raise MetadataError("Selected incremental stats requires at least one partition")
 
-        expected = {column.name for column in metadata.partition_columns}
+        expected = {column.name.casefold() for column in metadata.partition_columns}
         statements: list[str] = []
         for partition in request.partitions:
-            actual = set(partition.values)
+            supplied = {
+                str(name).casefold(): value
+                for name, value in partition.values.items()
+            }
+            actual = set(supplied)
             if actual != expected:
                 raise MetadataError(
                     "Every selected partition must contain all partition keys; "
                     f"expected={sorted(expected)!r}, actual={sorted(actual)!r}"
                 )
             spec = ", ".join(
-                f"{column.sql}={sql_literal(partition.values[column.name])}"
+                "{}={}".format(
+                    column.sql,
+                    sql_typed_literal(
+                        supplied[column.name.casefold()],
+                        column.data_type,
+                    ),
+                )
                 for column in metadata.partition_columns
             )
             statements.append(
@@ -1864,13 +1897,15 @@ class MaintenanceEngine:
             {"temporary_database": temporary_database},
         )
 
-    @staticmethod
-    def _table_lock(table: QualifiedTable) -> threading.Lock:
+    def _table_lock(self, table: QualifiedTable) -> threading.Lock:
+        key = "{}\0{}".format(
+            self.source_dsn.casefold(), table.display.casefold()
+        )
         with _TABLE_LOCKS_GUARD:
-            lock = _TABLE_LOCKS.get(table.display)
+            lock = _TABLE_LOCKS.get(key)
             if lock is None:
                 lock = threading.Lock()
-                _TABLE_LOCKS[table.display] = lock
+                _TABLE_LOCKS[key] = lock
             return lock
 
     @staticmethod
@@ -2530,6 +2565,8 @@ class MaintenanceEngine:
         details: Optional[dict] = None,
     ) -> None:
         event_details = dict(details or {})
+        if self.source_dsn:
+            event_details.setdefault("source_dsn", self.source_dsn)
         timeline_key = self._job_timelines.get(job_id, "")
         if timeline_key:
             event_details["timeline_key"] = timeline_key

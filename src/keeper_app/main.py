@@ -12,6 +12,7 @@ from .main_window import MainWindow
 from .runtime import KeeperRuntime
 from .splash import create_splash
 from .theme import APP_STYLE
+from .windows_startup import configure_windows_startup
 
 
 WINDOW_TITLE = "Keeper · Gobierno de tablas Impala"
@@ -51,6 +52,9 @@ def _set_native_window_title(window: MainWindow) -> None:
 
 
 def main() -> int:
+    start_minimized = "--minimized" in sys.argv[1:]
+    if start_minimized:
+        sys.argv = [value for value in sys.argv if value != "--minimized"]
     _configure_windows_identity()
     QCoreApplication.setOrganizationName("Keeper")
     QCoreApplication.setApplicationName("Keeper")
@@ -67,38 +71,64 @@ def main() -> int:
     app.setWindowIcon(QIcon(str(Path(__file__).parent / "resources" / "keeper.svg")))
     startup_clock = QElapsedTimer()
     startup_clock.start()
-    splash = create_splash()
-    splash.show()
-    app.processEvents()
+    splash = None
+    if not start_minimized:
+        splash = create_splash()
+        splash.show()
+        app.processEvents()
 
     instance_lock = QLockFile(str(app_data_dir() / "keeper.lock"))
     if not instance_lock.tryLock(100):
-        splash.close()
-        QMessageBox.information(
-            None,
-            "Keeper ya está abierto",
-            "Ya existe una instancia de Keeper ejecutándose, posiblemente en la bandeja.",
-        )
-        return 2
+        if splash is not None:
+            splash.close()
+        if not start_minimized:
+            QMessageBox.information(
+                None,
+                "Keeper ya está abierto",
+                "Ya existe una instancia de Keeper ejecutándose, posiblemente en la bandeja.",
+            )
+        return 0 if start_minimized else 2
+    startup_warning = ""
     try:
         runtime = KeeperRuntime()
+        if runtime.settings.start_with_windows:
+            try:
+                # Refresh the command in case Keeper.exe was upgraded or moved.
+                configure_windows_startup(True)
+            except (OSError, RuntimeError) as error:
+                startup_warning = str(error)
         window = MainWindow(runtime)
     except Exception as error:
-        splash.close()
+        if splash is not None:
+            splash.close()
         QMessageBox.critical(None, "Keeper no pudo iniciar", str(error))
         return 1
-    window.showMaximized()
+    if startup_warning:
+        window._append_terminal(
+            "WARNING",
+            "Inicio con Windows",
+            "No se pudo renovar el registro de inicio automático: {}".format(
+                startup_warning
+            ),
+        )
+    hidden_in_tray = start_minimized and window.tray.isVisible()
+    if hidden_in_tray:
+        window.hide()
+    else:
+        window.showMaximized()
     _set_native_window_title(window)
 
     def finish_splash() -> None:
+        assert splash is not None
         splash.finish(window)
         _set_native_window_title(window)
         window.raise_()
         window.activateWindow()
 
-    minimum_splash_ms = 1100
-    remaining = max(0, minimum_splash_ms - startup_clock.elapsed())
-    QTimer.singleShot(remaining, finish_splash)
+    if splash is not None:
+        minimum_splash_ms = 1100
+        remaining = max(0, minimum_splash_ms - startup_clock.elapsed())
+        QTimer.singleShot(remaining, finish_splash)
     return app.exec()
 
 

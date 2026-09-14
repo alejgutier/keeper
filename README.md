@@ -22,9 +22,9 @@ Para compilar un ejecutable tambien deben conservarse:
 5. `compilar_keeper.py`
 6. `requirements-compilacion.txt`
 
-La carpeta no incluye otra copia anidada de Keeper, pruebas, instaladores, archivos BAT,
-PowerShell, paquetes codificados ni herramientas de recuperacion. Esos elementos no participan
-en la ejecucion ni en la compilacion asistida de esta version.
+La carpeta no incluye otra copia anidada de Keeper, instaladores opacos, archivos BAT,
+PowerShell ni paquetes codificados. `tests/` contiene pruebas automatizadas y no se incorpora
+al ejecutable final.
 
 ## Requisitos
 
@@ -51,8 +51,45 @@ automáticamente una alternativa cuando es la única disponible. Si encuentra va
 Keeper exige que el usuario elija uno explícitamente y no inicia una sincronización hasta entonces.
 La barra lateral permite cambiar el usuario y el DSN detectado sin abrir
 la configuracion. La primera sincronizacion se ejecuta en segundo plano para el usuario de la
-sesion del PC. Si Impala no responde, Keeper conserva el ultimo snapshot local valido, pero no
-ejecuta mantenimiento hasta recuperar la conexion.
+sesion del PC. Los snapshots se identifican por DSN y usuario, de modo que dos conexiones pueden
+contener una tabla con el mismo nombre sin reemplazarse entre sí. Si Impala no responde, Keeper
+conserva el ultimo snapshot local valido de esa conexión, pero no ejecuta mantenimiento hasta
+recuperar exactamente ese DSN.
+
+## Ejecución desde la aplicación
+
+Keeper no instala servicios ni procesos independientes. El planificador y la cola trabajan
+únicamente mientras la aplicación está abierta o minimizada en la bandeja del sistema. Cerrar
+Keeper detiene nuevas adjudicaciones; al volver a abrirlo, los leases vencidos regresan a pendiente
+y las recreaciones pueden continuar desde su journal y checkpoints.
+
+La cola local se conserva en `keeper.db`: cada trabajo registra tabla, DSN, opciones, ciclo
+automático, progreso y el lease de la instancia que lo tomó. Esta persistencia protege frente a un
+cierre inesperado, pero no ejecuta mantenimiento con Keeper cerrado.
+
+En `Configuración > General` puede activarse **Iniciar Keeper al iniciar sesión en Windows**.
+Keeper registra el arranque solamente para el usuario actual, sin permisos administrativos ni
+servicios, y se abre directamente en la bandeja. La opción **Mantener Keeper en ejecución al cerrar
+la ventana** controla además que el botón de cerrar oculte la interfaz sin detener el planificador.
+
+## Coordinación central entre equipos
+
+Cada perfil disputa en su zona temporal un lease de planificador mediante una tabla mínima
+`__keeper_scheduler_*`. Solo el ganador evalúa y encola ese DSN. Antes de una recreación automática,
+Keeper crea atómicamente un marcador `__keeper_cycle_*` para `(tabla, ciclo)` y conserva token,
+equipo, usuario, lease y estado. Al confirmar el éxito registra una fila en
+`__keeper_automation_ledger` y elimina el marcador transitorio, evitando saturar el metastore. El
+ledger impide una segunda ejecución secuencial desde otro PC. Los leases vencidos pueden cambiar de
+dueño y el candado físico de la tabla continúa siendo la última barrera durante una recuperación.
+
+## Perfiles operativos por DSN
+
+`Configuración > Impala` resuelve un perfil independiente para el DSN seleccionado. Cada perfil
+conserva su tabla central, zona temporal, timeout, zona horaria, horas de actualización, umbral de
+edad, ventana de mantenimiento, habilitación del planificador y límites de concurrencia. Cambiar el
+DSN activo carga su perfil exacto; Keeper bloquea un DSN sin perfil en lugar de heredar valores de
+otra conexión. Los archivos antiguos se migran creando perfiles para el DSN activo y cada conexión
+ya utilizada por una estrella.
 
 ## Zona temporal de recreacion
 
@@ -121,7 +158,7 @@ muestra desde la aplicacion y conserva la versión y fecha indicadas al compilar
 ## Funciones conservadas
 
 - usuario inicial tomado de la sesion del PC, filtro SQL seguro y opcion para consultar otro usuario;
-- autodescubrimiento y selector del DSN ODBC, con snapshots separados por usuario;
+- autodescubrimiento y selector del DSN ODBC, con snapshots separados por conexión y usuario;
 - snapshot local SQLite y conciliacion con las dos cargas diarias de la tabla central;
 - continuidad local cuando Impala o la carga central no estan disponibles;
 - compute stats completo e incremental para particiones pendientes;
@@ -150,19 +187,50 @@ muestra desde la aplicacion y conserva la versión y fecha indicadas al compilar
   señal. La creación atómica confirma la propiedad incluso si el ODBC presenta las propiedades
   con otro formato; Keeper también reconoce y libera de inmediato un candado de este equipo cuyo
   trabajo ya terminó, siempre que no existan temporales, backups ni cuarentenas;
-- cola de trabajos con máximo global y límites separados para recreaciones, estadísticas y
-  operaciones livianas; pausa, cancelación real de pendientes o activos y reintento exclusivo de
-  fallidos sin bloquear la navegación;
+- cola durable con leases renovables, máximo global y límites separados para recreaciones, estadísticas y
+  operaciones livianas; cada trabajo captura su DSN y zona temporal al encolarse, la identidad
+  anti-duplicados es `(DSN, tabla)`, y la vista muestra la conexión de cada operación; incluye
+  pausa, cancelación real de pendientes o activos y reintento exclusivo de fallidos sin bloquear
+  la navegación;
 - una cancelación activa solicita `cursor.cancel()` al ODBC y detiene nuevas etapas; si era una
   recreación, conserva la original y deja la copia parcial disponible solo para recuperación manual;
 - vista previa de recreación con estrategia prevista por tabla, volumen de origen, pico de espacio
   temporal, calidad elegida y concurrencia efectiva antes de confirmar;
+- recreación automática opt-in por tabla: la silueta `☆` queda inactiva y la estrella dorada `★`
+  identifica candidatas; cada una puede seguir el umbral de su perfil ODBC (14 días por
+  defecto) o una fecha concreta. El planificador evita duplicados, dispara una sola vez por ciclo
+  y vuelve a habilitar la regla de edad cuando el catálogo confirma que la tabla rejuveneció;
+- centro de automatización con estado global, métricas, búsqueda y filtros operativos, próxima
+  ejecución por tabla, conexión ODBC, edad observada, bloqueos, trabajos en cola, ejecuciones activas,
+  recuperaciones y último resultado automático auditable. Desde el mismo centro se puede activar
+  o pausar la política, evaluarla inmediatamente, editar cada regla y localizar la tabla en el
+  catálogo; las candidatas activas abren directamente su trabajo en Cola y los ciclos cerrados o
+  recuperables abren su trazabilidad en Historial. El resultado, la hora y el identificador del
+  último intento quedan persistidos para distinguir después de un reinicio un éxito, una
+  cancelación, un fallo, una interrupción o un rollback seguro;
+- orquestación automática multiconexión: Keeper mantiene y actualiza en segundo plano cada
+  snapshot `(DSN, usuario)` requerido por las estrellas, ejecuta y recupera siempre mediante el
+  DSN capturado y bloquea cualquier trabajo cuyo DSN no esté disponible. Nunca sustituye una
+  conexión ausente por la conexión visible en la barra lateral; las recuperaciones históricas sin
+  DSN quedan igualmente bloqueadas para revisión segura;
+- ejecución deliberadamente ligada a la aplicación: el planificador funciona con Keeper abierto o
+  en la bandeja, sin instalar servicios ni mantener procesos headless independientes;
+- inicio opcional con la sesión de Windows mediante el registro del usuario actual; abre Keeper
+  minimizado en la bandeja y no requiere permisos de administrador;
+- liderazgo central por DSN y adjudicación idempotente de cada `(tabla, ciclo)` mediante marcadores
+  atómicos en Impala, evitando duplicados entre equipos aunque sus journals sean locales;
+- perfiles operativos independientes por DSN para catálogo, zona temporal, zona horaria, umbral,
+  ventana y concurrencia; ninguna conexión hereda silenciosamente la política de otra;
+- ventana de mantenimiento opcional por días y horas para las recreaciones automáticas. Admite
+  intervalos que cruzan medianoche —por ejemplo, lunes de 20:00 a martes 05:00— y mantiene las
+  candidatas vencidas listas hasta la siguiente apertura, sin duplicarlas ni saltarse los controles
+  de seguridad de la cola;
 - timeline adaptativo con las etapas reales de recreación, estadísticas, depuración, cambio de dueño, sincronización y recuperación; progreso por tabla, progreso general y tiempo transcurrido en vivo;
 - historial auditable con duración total acumulada por trabajo, incluida la continuidad después de una recuperación;
 - terminal alineada y filtrable por nivel, busqueda, SQL/detalles opcionales, copia y descarga;
 - modo de terminal a pantalla completa mediante el boton **Expandir** o `F11`, restaurable con
   el mismo boton, `F11` o `Esc`;
-- historial filtrable por usuario, equipo, operacion, resultado, tabla y fechas, detalle de log
+- historial filtrable por conexión ODBC, usuario, equipo, operacion, resultado, tabla y fechas, detalle de log
   expandible y exportacion de auditoria en CSV o JSON;
 - recordatorios por umbral automático, día semanal, fecha específica o semana del mes, con
   acciones para abrir riesgos, posponer una hora o silenciar el resto del día;
@@ -174,6 +242,13 @@ muestra desde la aplicacion y conserva la versión y fecha indicadas al compilar
 - splash y bandeja del sistema con accesos a los recordatorios activos.
 
 ## Validacion minima
+
+Las pruebas puras, que no requieren PySide6 ni un DSN real, se ejecutan con:
+
+```text
+set PYTHONPATH=src
+python -m unittest discover -s tests -v
+```
 
 Despues de escribir cada archivo, guarde y verifique que el editor no reporte errores de sintaxis.
 Antes de usar tablas productivas deben validarse permisos, DSN, esquema de la tabla central,

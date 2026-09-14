@@ -169,6 +169,8 @@ def validate_files() -> None:
         BUILD_INFO,
         RESOURCE_DIR / "keeper.svg",
         SOURCE_DIR / "keeper_app" / "main.py",
+        SOURCE_DIR / "keeper_app" / "coordination.py",
+        SOURCE_DIR / "keeper_app" / "windows_startup.py",
         SOURCE_DIR / "keeper_engine" / "service.py",
     )
     missing = [str(path.relative_to(ROOT)) for path in required if not path.is_file()]
