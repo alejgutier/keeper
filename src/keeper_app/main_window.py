@@ -102,6 +102,7 @@ from .scheduling import (
     timezone_datetime,
     timezone_for_name,
 )
+from .splash import create_keeper_app_icon
 from .theme import APP_STYLE, KeeperComboBox
 from .windows_startup import configure_windows_startup
 from .workers import FunctionWorker
@@ -1163,9 +1164,7 @@ class MainWindow(QMainWindow):
         mark.setObjectName("CatalogEmptyMark")
         mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
         mark.setFixedSize(54, 54)
-        mark_pixmap = QPixmap(
-            str(Path(__file__).parent / "resources" / "keeper.svg")
-        )
+        mark_pixmap = create_keeper_app_icon().pixmap(42, 42)
         if mark_pixmap.isNull():
             mark.setText("K/")
         else:
@@ -2310,7 +2309,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _app_icon() -> QIcon:
-        return QIcon(str(Path(__file__).parent / "resources" / "keeper.svg"))
+        return create_keeper_app_icon()
 
     def refresh_views(self) -> None:
         self._refresh_mode_status()

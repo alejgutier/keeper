@@ -1,16 +1,14 @@
 from __future__ import annotations
 
 import sys
-from pathlib import Path
 
 from PySide6.QtCore import QCoreApplication, QElapsedTimer, QLockFile, QTimer
-from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from .config import app_data_dir
 from .main_window import MainWindow
 from .runtime import KeeperRuntime
-from .splash import create_splash
+from .splash import create_keeper_app_icon, create_splash
 from .theme import APP_STYLE
 from .windows_startup import configure_windows_startup
 
@@ -68,7 +66,7 @@ def main() -> int:
     app.setStyle("Fusion")
     app.setStyleSheet(APP_STYLE)
     app.setQuitOnLastWindowClosed(False)
-    app.setWindowIcon(QIcon(str(Path(__file__).parent / "resources" / "keeper.svg")))
+    app.setWindowIcon(create_keeper_app_icon())
     startup_clock = QElapsedTimer()
     startup_clock.start()
     splash = None

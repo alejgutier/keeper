@@ -10,8 +10,8 @@
       <stop offset="1" stop-color="#1688d4"/>
     </linearGradient>
   </defs>
-  <rect x="5" y="5" width="118" height="118" rx="27" fill="url(#shell)" stroke="#24445a" stroke-width="2"/>
-  <rect x="17" y="14" width="37" height="4" rx="2" fill="url(#accent)"/>
-  <path d="M25 30h15v28l22-28h18L53 63l29 37H62L40 70v30H25Z" fill="#f4faff"/>
-  <path d="M96 25h12L80 104H68Z" fill="url(#accent)"/>
+  <rect x="1.5" y="1.5" width="125" height="125" rx="27" fill="url(#shell)" stroke="#2b526b" stroke-width="2"/>
+  <rect x="14" y="10" width="44" height="5" rx="2.5" fill="url(#accent)"/>
+  <path d="M20 24h19v31l24-31h22L54 62l33 43H63L39 71v34H20Z" fill="#f4faff"/>
+  <path d="M99 19h15l-30 90H69Z" fill="url(#accent)"/>
 </svg>

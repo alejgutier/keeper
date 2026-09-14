@@ -4,9 +4,11 @@ from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import (
     QColor,
     QFont,
+    QIcon,
     QImage,
     QLinearGradient,
     QPainter,
+    QPainterPath,
     QPen,
     QPixmap,
 )
@@ -23,44 +25,68 @@ def _font(size: int, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
 
 
 def render_keeper_icon(size: int = 512) -> QImage:
-    """Render the K/ mark without depending on an external raster asset."""
+    """Render a taskbar-first K/ mark with almost no transparent padding.
+
+    Windows already reserves breathing room around taskbar icons. Keeping a
+    second large inset inside the ICO makes the product mark look noticeably
+    smaller than neighboring apps, especially at 24 and 32 px. The geometry is
+    drawn in a normalized 128 px canvas so every generated ICO size preserves
+    the same strong silhouette without depending on an installed font.
+    """
     image = QImage(size, size, QImage.Format.Format_ARGB32_Premultiplied)
     image.fill(Qt.GlobalColor.transparent)
     painter = QPainter(image)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.scale(size / 128.0, size / 128.0)
 
-    inset = size * 0.035
-    frame = QRectF(inset, inset, size - inset * 2, size - inset * 2)
+    frame = QRectF(1.5, 1.5, 125.0, 125.0)
     background = QLinearGradient(frame.topLeft(), frame.bottomRight())
     background.setColorAt(0.0, QColor("#0D2031"))
     background.setColorAt(0.62, QColor("#07121F"))
     background.setColorAt(1.0, QColor("#050B13"))
     painter.setBrush(background)
-    painter.setPen(QPen(QColor("#24445A"), max(1.0, size * 0.008)))
-    painter.drawRoundedRect(frame, size * 0.19, size * 0.19)
+    painter.setPen(QPen(QColor("#2B526B"), 2.0))
+    painter.drawRoundedRect(frame, 27.0, 27.0)
 
-    accent = QLinearGradient(0, 0, size, size)
+    accent = QLinearGradient(0, 0, 128, 128)
     accent.setColorAt(0.0, QColor("#62D6FF"))
     accent.setColorAt(1.0, QColor("#1688D4"))
     painter.setPen(Qt.PenStyle.NoPen)
     painter.setBrush(accent)
-    painter.drawRoundedRect(
-        QRectF(size * 0.13, size * 0.10, size * 0.29, size * 0.025),
-        size * 0.012,
-        size * 0.012,
-    )
+    painter.drawRoundedRect(QRectF(14, 10, 44, 5), 2.5, 2.5)
 
-    mark_font = _font(int(size * 0.34), QFont.Weight.Black)
-    mark_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, -size * 0.014)
-    painter.setFont(mark_font)
-    painter.setPen(QColor("#F4FAFF"))
-    painter.drawText(
-        QRectF(size * 0.08, size * 0.18, size * 0.84, size * 0.68),
-        Qt.AlignmentFlag.AlignCenter,
-        "K/",
-    )
+    keeper_k = QPainterPath()
+    keeper_k.moveTo(20, 24)
+    keeper_k.lineTo(39, 24)
+    keeper_k.lineTo(39, 55)
+    keeper_k.lineTo(63, 24)
+    keeper_k.lineTo(85, 24)
+    keeper_k.lineTo(54, 62)
+    keeper_k.lineTo(87, 105)
+    keeper_k.lineTo(63, 105)
+    keeper_k.lineTo(39, 71)
+    keeper_k.lineTo(39, 105)
+    keeper_k.lineTo(20, 105)
+    keeper_k.closeSubpath()
+    painter.setBrush(QColor("#F4FAFF"))
+    painter.drawPath(keeper_k)
+
+    keeper_slash = QPainterPath()
+    keeper_slash.moveTo(99, 19)
+    keeper_slash.lineTo(114, 19)
+    keeper_slash.lineTo(84, 109)
+    keeper_slash.lineTo(69, 109)
+    keeper_slash.closeSubpath()
+    painter.setBrush(accent)
+    painter.drawPath(keeper_slash)
     painter.end()
     return image
+
+
+def create_keeper_app_icon(size: int = 256) -> QIcon:
+    """Return the same enlarged mark for windows, taskbar and system tray."""
+
+    return QIcon(QPixmap.fromImage(render_keeper_icon(size)))
 
 
 def render_keeper_splash(
