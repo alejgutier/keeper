@@ -843,6 +843,14 @@ class SettingsDialog(QDialog):
         self.profile_threshold.setRange(1, 9999)
         self.profile_threshold.setSuffix(" días")
         self.profile_threshold.setValue(active_profile.threshold_days)
+        self.profile_catalog_age = QSpinBox()
+        self.profile_catalog_age.setRange(0, 365)
+        self.profile_catalog_age.setSuffix(" días")
+        self.profile_catalog_age.setValue(active_profile.catalog_max_age_days)
+        self.profile_catalog_age.setToolTip(
+            "Antigüedad máxima de la medición central para recrear automáticamente. "
+            "Cero exige una medición de hoy."
+        )
         profile_times = list(active_profile.refresh_times[:2])
         while len(profile_times) < 2:
             profile_times.append(("10:00", "15:00")[len(profile_times)])
@@ -897,6 +905,7 @@ class SettingsDialog(QDialog):
         impala_form.addRow("Actualización 1", self.profile_refresh_1)
         impala_form.addRow("Actualización 2", self.profile_refresh_2)
         impala_form.addRow("Umbral automático", self.profile_threshold)
+        impala_form.addRow("Vigencia del catálogo", self.profile_catalog_age)
         profile_window_row = QWidget()
         profile_window_layout = QHBoxLayout(profile_window_row)
         profile_window_layout.setContentsMargins(0, 0, 0, 0)
@@ -1145,6 +1154,7 @@ class SettingsDialog(QDialog):
         self.profile_scheduler.setChecked(profile.scheduler_enabled)
         self.profile_timezone.setText(profile.timezone_name)
         self.profile_threshold.setValue(profile.threshold_days)
+        self.profile_catalog_age.setValue(profile.catalog_max_age_days)
         times = list(profile.refresh_times[:2])
         while len(times) < 2:
             times.append(("10:00", "15:00")[len(times)])
@@ -1335,6 +1345,7 @@ class SettingsDialog(QDialog):
             ]
         )
         profile.threshold_days = self.profile_threshold.value()
+        profile.catalog_max_age_days = self.profile_catalog_age.value()
         profile.maintenance_window_enabled = self.profile_window.isChecked()
         profile.maintenance_window_start = (
             self.profile_window_start.time().toString("HH:mm")

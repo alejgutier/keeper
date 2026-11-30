@@ -128,7 +128,8 @@ def main() -> int:
             if splash is not None:
                 splash.close()
         else:
-            window.showMaximized()
+            window.show()
+            window._sync_terminal_visibility_controls()
             _set_native_window_title(window)
             if splash is not None:
                 splash.finish(window)

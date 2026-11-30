@@ -264,6 +264,7 @@ class OperationQueue:
         operation_limits: Optional[Dict[str, int]] = None,
         dsn_limits: Optional[Mapping[str, Mapping[str, int]]] = None,
         allowed_dsns: Optional[Iterable[str]] = None,
+        fresh_automatic_scopes: Optional[set[tuple[str, str]]] = None,
     ) -> Tuple[QueueItem, ...]:
         del active_count  # persisted running rows are the cross-process authority
         maximum = max(1, int(maximum))
@@ -332,6 +333,12 @@ class OperationQueue:
                         continue
                     if active_by_dsn_group.get((dsn_key, group), 0) >= group_limit:
                         continue
+                    if fresh_automatic_scopes is not None and operation == "recreate":
+                        item = self._from_row(row)
+                        if item.options.get("_automatic_recreation") and (
+                            dsn_key, item.entry.owner.casefold()
+                        ) not in fresh_automatic_scopes:
+                            continue
                     started_at = _now()
                     lease_until = _lease_deadline(self.lease_seconds)
                     cursor = self._connection.execute(

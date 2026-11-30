@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Iterable, Mapping, Optional
 from zoneinfo import ZoneInfo
 
@@ -63,6 +63,16 @@ def format_measurement_date(value: str) -> str:
     except (TypeError, ValueError):
         return raw.replace("T", " ")[:10]
     return parsed.strftime("%d/%m/%Y")
+
+
+def catalog_measurement_age_days(value: str, today: date) -> Optional[int]:
+    """Compare the central business date with the DSN's local calendar day."""
+    try:
+        measured = datetime.fromisoformat(value.strip().replace("Z", "+00:00")).date()
+    except ValueError:
+        return None
+    age = (today - measured).days
+    return age if age >= 0 else None
 
 
 def format_timezone_timestamp(

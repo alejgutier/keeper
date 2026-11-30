@@ -771,9 +771,13 @@ class JobJournal:
         table_query: str = "",
         date_from: str = "",
         date_to: str = "",
+        job_id: str = "",
     ) -> list[dict[str, Any]]:
         filters = []
         parameters: list[Any] = []
+        if job_id:
+            filters.append("id=?")
+            parameters.append(job_id)
         if actor_user:
             filters.append("actor_user=? COLLATE NOCASE")
             parameters.append(actor_user)

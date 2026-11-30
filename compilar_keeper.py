@@ -29,6 +29,7 @@ SOURCE_DIR = ROOT / "src"
 ENTRY_POINT = ROOT / "run_keeper.py"
 BUILD_INFO = SOURCE_DIR / "keeper_app" / "build_info.py"
 RESOURCE_DIR = SOURCE_DIR / "keeper_app" / "resources"
+WINDOWS_ICON = RESOURCE_DIR / "keeper.ico"
 EXPECTED_PYTHON = (3, 9, 12)
 DEFAULT_VERSION = "1.0.0"
 DEFAULT_COMPANY = "Empresa"
@@ -154,7 +155,6 @@ def missing_modules() -> List[str]:
         "PyInstaller": "PyInstaller",
         "PySide6": "PySide6-Essentials",
         "pyodbc": "pyodbc",
-        "PIL": "Pillow",
     }
     return [
         label
@@ -167,7 +167,8 @@ def validate_files() -> None:
     required = (
         ENTRY_POINT,
         BUILD_INFO,
-        RESOURCE_DIR / "keeper.svg",
+        WINDOWS_ICON,
+        RESOURCE_DIR / "keeper-brand.svg",
         SOURCE_DIR / "keeper_app" / "main.py",
         SOURCE_DIR / "keeper_app" / "coordination.py",
         SOURCE_DIR / "keeper_app" / "windows_startup.py",
@@ -268,43 +269,6 @@ def write_windows_version_file(metadata: BuildMetadata, destination: Path) -> Pa
     return version_file
 
 
-def generate_windows_icon(destination: Path) -> Path:
-    destination.mkdir(parents=True, exist_ok=True)
-    if str(SOURCE_DIR) not in sys.path:
-        sys.path.insert(0, str(SOURCE_DIR))
-
-    from PIL import Image
-    from PySide6.QtWidgets import QApplication
-    from keeper_app.splash import render_keeper_icon
-
-    application = QApplication.instance() or QApplication([])
-    png_path = destination / "keeper-icon-source.png"
-    icon_path = destination / "keeper.ico"
-    if not render_keeper_icon(512).save(str(png_path), "PNG"):
-        raise BuildError("Qt no pudo generar el icono temporal de Keeper.")
-    application.processEvents()
-
-    icon_sizes = [
-        (16, 16),
-        (24, 24),
-        (32, 32),
-        (48, 48),
-        (64, 64),
-        (128, 128),
-        (256, 256),
-    ]
-    try:
-        with Image.open(str(png_path)) as image:
-            image.convert("RGBA").save(
-                str(icon_path), format="ICO", sizes=icon_sizes
-            )
-    except (OSError, ValueError) as error:
-        raise BuildError("No se pudo crear keeper.ico: {}".format(error))
-    if not icon_path.is_file() or icon_path.stat().st_size < 100:
-        raise BuildError("El icono de Windows quedó vacío o incompleto.")
-    return icon_path
-
-
 def output_directory(metadata: BuildMetadata) -> Path:
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     safe_version = metadata.version.replace(".", "_")
@@ -315,7 +279,6 @@ def pyinstaller_command(
     output_dir: Path,
     work_dir: Path,
     spec_dir: Path,
-    icon_path: Path,
     version_file: Path,
 ) -> List[str]:
     return [
@@ -331,7 +294,7 @@ def pyinstaller_command(
         "--workpath={}".format(work_dir),
         "--specpath={}".format(spec_dir),
         "--paths={}".format(SOURCE_DIR),
-        "--icon={}".format(icon_path),
+        "--icon={}".format(WINDOWS_ICON),
         "--version-file={}".format(version_file),
         # PyInstaller 6 usa ':' para separar origen y destino también en Windows.
         "--add-data={}:keeper_app/resources".format(RESOURCE_DIR),
@@ -433,7 +396,7 @@ def compile_keeper(metadata: BuildMetadata) -> Tuple[Path, int, str, Path]:
     print("[2/6] Verificando sintaxis Python sin generar archivos auxiliares...")
     validate_python_syntax()
 
-    print("[3/6] Actualizando versión, fecha, icono y splash interno...")
+    print("[3/6] Actualizando versión y fecha del ejecutable y del splash...")
     write_build_info(metadata)
     build_root = ROOT / "build"
     build_root.mkdir(parents=True, exist_ok=True)
@@ -447,7 +410,6 @@ def compile_keeper(metadata: BuildMetadata) -> Tuple[Path, int, str, Path]:
     )
     cleanup_warning = ""
     try:
-        icon_path = generate_windows_icon(temporary / "branding")
         version_file = write_windows_version_file(metadata, temporary / "metadata")
 
         print("[4/6] Empaquetando un único Keeper.exe con PyInstaller...")
@@ -456,7 +418,6 @@ def compile_keeper(metadata: BuildMetadata) -> Tuple[Path, int, str, Path]:
             temporary_dist,
             temporary / "work",
             temporary / "spec",
-            icon_path,
             version_file,
         )
         run_pyinstaller(command, log_path)

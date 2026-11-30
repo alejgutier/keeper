@@ -8,12 +8,14 @@ import sqlite3
 from copy import deepcopy
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import (
+    QByteArray,
     QPointF,
     QObject,
     QRectF,
+    QSettings,
     QSize,
     Qt,
     QThreadPool,
@@ -26,6 +28,7 @@ from PySide6.QtGui import (
     QColor,
     QCloseEvent,
     QIcon,
+    QKeySequence,
     QPainter,
     QPainterPath,
     QPen,
@@ -48,6 +51,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QProgressBar,
+    QScrollArea,
     QSizePolicy,
     QSplitter,
     QStackedWidget,
@@ -107,7 +111,7 @@ from .scheduling import (
     timezone_datetime,
     timezone_for_name,
 )
-from .splash import create_keeper_app_icon
+from .splash import create_keeper_app_icon, render_keeper_brand
 from .theme import APP_STYLE, KeeperComboBox
 from .windows_startup import configure_windows_startup
 from .workers import FunctionWorker
@@ -588,6 +592,9 @@ class MainWindow(QMainWindow):
         self._last_recovery_attempt_at: Optional[datetime] = None
         self._last_cleanup_attempt_at: Optional[datetime] = None
         self._entries_by_name: Dict[str, CatalogEntry] = {}
+        self._catalog_filter = ""
+        self._catalog_selection_scope = ("", "")
+        self._marked_table_names: set[str] = set()
         self._nav_buttons: List[QPushButton] = []
         self._sidebar_collapsed = False
         self._sidebar_expanded_widgets: List[QWidget] = []
@@ -611,6 +618,8 @@ class MainWindow(QMainWindow):
         self._catalog_sync_in_progress = False
         self._terminal_expanded = False
         self._terminal_splitter_sizes: List[int] = []
+        self._terminal_visible_sizes: List[int] = [610, 260]
+        self._terminal_was_visible_before_expand = True
         self._terminal_previous_window_state = Qt.WindowState.WindowNoState
         self._recovery_table_keys: set[tuple[str, str]] = set()
         self._history_detail_job_id = ""
@@ -629,9 +638,16 @@ class MainWindow(QMainWindow):
             application.windowIcon() if application is not None else QIcon()
         )
         self.setWindowIcon(
-            application_icon if not application_icon.isNull() else self._app_icon()
+            application_icon if not application_icon.isNull() else create_keeper_app_icon()
         )
         self._build_ui()
+        self._workspace_settings = QSettings(
+            str(self.runtime.database_path.parent / "workspace.ini"),
+            QSettings.Format.IniFormat,
+        )
+        self._restore_workspace_preferences()
+        if application is not None:
+            application.aboutToQuit.connect(self._save_workspace_preferences)
         self._elapsed_timer = QTimer(self)
         self._elapsed_timer.setInterval(1_000)
         self._elapsed_timer.timeout.connect(self._update_elapsed_display)
@@ -685,14 +701,19 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self._build_automation_page())
 
         self.main_splitter = QSplitter(Qt.Orientation.Vertical)
-        self.main_splitter.setChildrenCollapsible(False)
+        self.main_splitter.setObjectName("MainSplitter")
+        self.main_splitter.setHandleWidth(7)
+        self.main_splitter.setChildrenCollapsible(True)
         self.main_splitter.addWidget(self.pages)
         self.terminal_frame = self._build_terminal()
-        self.terminal_frame.setMinimumHeight(255)
+        self.terminal_frame.setMinimumHeight(0)
         self.main_splitter.addWidget(self.terminal_frame)
+        self.main_splitter.setCollapsible(0, False)
+        self.main_splitter.setCollapsible(1, True)
         self.main_splitter.setStretchFactor(0, 4)
         self.main_splitter.setStretchFactor(1, 3)
-        self.main_splitter.setSizes([490, 385])
+        self.main_splitter.setSizes(self._terminal_visible_sizes)
+        self.main_splitter.splitterMoved.connect(self._terminal_splitter_moved)
         root_layout.addWidget(self.main_splitter, 1)
 
         terminal_toggle = QAction("Alternar terminal en pantalla completa", self)
@@ -703,6 +724,10 @@ class MainWindow(QMainWindow):
         terminal_restore.setShortcut("Esc")
         terminal_restore.triggered.connect(self._restore_terminal_workspace)
         self.addAction(terminal_restore)
+        terminal_visibility = QAction("Mostrar u ocultar consola", self)
+        terminal_visibility.setShortcut("Ctrl+J")
+        terminal_visibility.triggered.connect(self._toggle_terminal_visibility)
+        self.addAction(terminal_visibility)
         sidebar_toggle = QAction("Contraer o expandir navegación", self)
         sidebar_toggle.setShortcut("Ctrl+B")
         sidebar_toggle.triggered.connect(self._toggle_sidebar)
@@ -720,10 +745,12 @@ class MainWindow(QMainWindow):
         self._sidebar_layout = layout
         brand_row = QHBoxLayout()
         brand_row.setSpacing(5)
-        self.sidebar_brand_mark = QLabel("K/")
+        self.sidebar_brand_mark = QLabel()
         self.sidebar_brand_mark.setObjectName("BrandMark")
         self.sidebar_brand_mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.sidebar_brand_mark.setFixedSize(38, 38)
+        self.sidebar_brand_mark.setPixmap(QPixmap.fromImage(render_keeper_brand(128)))
+        self.sidebar_brand_mark.setScaledContents(True)
         brand_text_host = QWidget()
         brand_text = QVBoxLayout(brand_text_host)
         brand_text.setContentsMargins(0, 0, 0, 0)
@@ -748,25 +775,38 @@ class MainWindow(QMainWindow):
         layout.addSpacing(9)
         self._sidebar_expanded_widgets.append(brand_text_host)
 
+        # Keep the settings button outside the scrolling navigation and status.
+        scroll = QScrollArea()
+        scroll.setObjectName("SidebarScroll")
+        scroll.viewport().setObjectName("SidebarViewport")
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        content = QWidget()
+        content.setObjectName("SidebarContent")
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(4)
+
         section = QLabel("NAVEGACIÓN")
         section.setObjectName("SideSection")
-        layout.addWidget(section)
+        content_layout.addWidget(section)
         self._sidebar_expanded_widgets.append(section)
-        self._add_nav(layout, "Tablas", 0, "tables")
-        self._add_nav(layout, "Automatización", 5, "automation")
-        self._add_nav(layout, "Cola", 1, "queue")
-        self._add_nav(layout, "Historial", 2, "history")
-        self._add_nav(layout, "Vigilancia", 3, "watch")
-        self._add_nav(layout, "Recordatorios", 4, "alerts")
+        self._add_nav(content_layout, "Tablas", 0, "tables")
+        self._add_nav(content_layout, "Automatización", 5, "automation")
+        self._add_nav(content_layout, "Cola", 1, "queue")
+        self._add_nav(content_layout, "Historial", 2, "history")
+        self._add_nav(content_layout, "Vigilancia", 3, "watch")
+        self._add_nav(content_layout, "Recordatorios", 4, "alerts")
 
-        layout.addSpacing(6)
+        content_layout.addSpacing(6)
         context = QLabel("CONTEXTO IMPALA")
         context.setObjectName("SideSection")
-        layout.addWidget(context)
+        content_layout.addWidget(context)
         self._sidebar_expanded_widgets.append(context)
         owner_label = QLabel("USUARIO")
         owner_label.setObjectName("SideControlLabel")
-        layout.addWidget(owner_label)
+        content_layout.addWidget(owner_label)
         self._sidebar_expanded_widgets.append(owner_label)
         self.owner_combo = KeeperComboBox()
         self.owner_combo.setObjectName("SideContextCombo")
@@ -777,12 +817,12 @@ class MainWindow(QMainWindow):
         )
         self.owner_combo.view().setMinimumWidth(245)
         self.owner_combo.activated.connect(self._owner_selected)
-        layout.addWidget(self.owner_combo)
+        content_layout.addWidget(self.owner_combo)
         self._sidebar_expanded_widgets.append(self.owner_combo)
 
         dsn_label = QLabel("DSN ODBC")
         dsn_label.setObjectName("SideControlLabel")
-        layout.addWidget(dsn_label)
+        content_layout.addWidget(dsn_label)
         self._sidebar_expanded_widgets.append(dsn_label)
         self.dsn_combo = KeeperComboBox()
         self.dsn_combo.setObjectName("SideContextCombo")
@@ -792,12 +832,12 @@ class MainWindow(QMainWindow):
         )
         self.dsn_combo.view().setMinimumWidth(245)
         self.dsn_combo.activated.connect(self._dsn_selected)
-        layout.addWidget(self.dsn_combo)
+        content_layout.addWidget(self.dsn_combo)
         self._sidebar_expanded_widgets.append(self.dsn_combo)
 
         temporary_database_label = QLabel("ZONA TEMPORAL")
         temporary_database_label.setObjectName("SideControlLabel")
-        layout.addWidget(temporary_database_label)
+        content_layout.addWidget(temporary_database_label)
         self._sidebar_expanded_widgets.append(temporary_database_label)
         self.temporary_database_input = QLineEdit(
             self.runtime.settings.impala.temporary_database.strip()
@@ -815,7 +855,7 @@ class MainWindow(QMainWindow):
         self.temporary_database_input.editingFinished.connect(
             self._temporary_database_edited
         )
-        layout.addWidget(self.temporary_database_input)
+        content_layout.addWidget(self.temporary_database_input)
         self._sidebar_expanded_widgets.append(self.temporary_database_input)
 
         self.refresh_button = QPushButton("Sincronizar")
@@ -828,9 +868,9 @@ class MainWindow(QMainWindow):
         self.refresh_button.clicked.connect(
             lambda checked=False: self.refresh_catalog(manual=True)
         )
-        layout.addSpacing(4)
-        layout.addWidget(self.refresh_button)
-        layout.addStretch(1)
+        content_layout.addSpacing(4)
+        content_layout.addWidget(self.refresh_button)
+        content_layout.addStretch(1)
 
         self.sidebar_status = QFrame()
         self.sidebar_status.setObjectName("SideStatus")
@@ -856,9 +896,12 @@ class MainWindow(QMainWindow):
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
         )
         status_layout.addWidget(self.last_refresh_label)
-        layout.addWidget(self.sidebar_status)
+        content_layout.addWidget(self.sidebar_status)
         self._sidebar_expanded_widgets.append(self.sidebar_status)
 
+        scroll.setWidget(content)
+        layout.addWidget(scroll, 1)
+        layout.addSpacing(4)
         self.settings_button = QPushButton("Configuración")
         self.settings_button.setProperty("nav", True)
         self.settings_button.setProperty("expandedText", "Configuración")
@@ -878,6 +921,38 @@ class MainWindow(QMainWindow):
         self._sidebar_expanded_widgets.append(self.sidebar_version)
         return panel
 
+    def _restore_workspace_preferences(self) -> None:
+        settings = self._workspace_settings
+        geometry = settings.value("window/geometry")
+        if not isinstance(geometry, QByteArray) or not self.restoreGeometry(geometry):
+            self.setWindowState(Qt.WindowState.WindowMaximized)
+        self._set_sidebar_collapsed(settings.value("sidebar/collapsed", False, type=bool))
+        header = settings.value("history/header")
+        if isinstance(header, QByteArray):
+            self.history_table.horizontalHeader().restoreState(header)
+        top = settings.value("terminal/workspaceHeight", 610, type=int)
+        bottom = settings.value("terminal/consoleHeight", 260, type=int)
+        self._terminal_visible_sizes = [max(1, top), max(1, bottom)]
+        self.main_splitter.setSizes(self._terminal_visible_sizes)
+        if settings.value("terminal/hidden", False, type=bool):
+            self.terminal_frame.hide()
+        QTimer.singleShot(0, self._sync_terminal_visibility_controls)
+
+    def _save_workspace_preferences(self) -> None:
+        if self._terminal_expanded:
+            return  # The prior workspace was saved before entering fullscreen.
+        settings = self._workspace_settings
+        settings.setValue("window/geometry", self.saveGeometry())
+        settings.setValue("sidebar/collapsed", self._sidebar_collapsed)
+        settings.setValue("history/header", self.history_table.horizontalHeader().saveState())
+        sizes = self.main_splitter.sizes()
+        visible = not self.terminal_frame.isHidden() and sizes[1] > 0
+        top, bottom = sizes if visible else self._terminal_visible_sizes
+        settings.setValue("terminal/workspaceHeight", top)
+        settings.setValue("terminal/consoleHeight", bottom)
+        settings.setValue("terminal/hidden", not visible)
+        settings.sync()
+
     def _build_execution_footer(self) -> None:
         footer = self.statusBar()
         footer.setObjectName("ExecutionFooter")
@@ -890,6 +965,16 @@ class MainWindow(QMainWindow):
         self.footer_execution_progress.setFixedSize(150, 7)
         self.footer_execution_progress.setRange(0, 1)
         self.footer_execution_progress.setValue(1)
+        self.footer_terminal_toggle = QPushButton("▾  Ocultar consola")
+        self.footer_terminal_toggle.setObjectName("FooterTerminalToggle")
+        self.footer_terminal_toggle.setFixedHeight(22)
+        self.footer_terminal_toggle.setToolTip(
+            "Mostrar u ocultar la consola de ejecución (Ctrl+J)"
+        )
+        self.footer_terminal_toggle.clicked.connect(
+            self._toggle_terminal_visibility
+        )
+        footer.addPermanentWidget(self.footer_terminal_toggle)
         footer.addPermanentWidget(self.footer_execution_state)
         footer.addPermanentWidget(self.footer_execution_progress)
 
@@ -941,7 +1026,7 @@ class MainWindow(QMainWindow):
             if expanded
             else "Sincronizar Impala · usuario {} · DSN {}".format(
                 self._active_owner,
-                self.runtime.settings.impala_dsn or "sin DSN",
+                self.runtime.settings.impala.dsn or "sin DSN",
             )
         )
         self.sidebar_toggle.setIcon(
@@ -953,7 +1038,7 @@ class MainWindow(QMainWindow):
             else "Contraer navegación (Ctrl+B)"
         )
 
-    def _navigate(self, index: int) -> None:
+    def _navigate(self, index: int, *, history_job_id: str = "") -> None:
         self.pages.setCurrentIndex(index)
         for button in self._nav_buttons:
             button.setProperty("active", int(button.property("pageIndex")) == index)
@@ -962,7 +1047,7 @@ class MainWindow(QMainWindow):
         if index == 1:
             self._refresh_queue()
         elif index == 2:
-            self._refresh_history()
+            self._refresh_history(focus_job_id=history_job_id)
         elif index in {3, 4}:
             self._refresh_reminders()
         elif index == 5:
@@ -1070,7 +1155,7 @@ class MainWindow(QMainWindow):
         self.table.setObjectName("CatalogTable")
         self.table.setHorizontalHeaderLabels(self.TABLE_COLUMNS)
         self.table.setAlternatingRowColors(True)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectItems)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setShowGrid(False)
@@ -1101,7 +1186,8 @@ class MainWindow(QMainWindow):
         self.table.setColumnHidden(2, True)
         self.table.horizontalHeaderItem(1).setToolTip(
             "Identificador completo de Impala en formato esquema.tabla. "
-            "Haz doble clic o usa el menú contextual para copiarlo."
+            "Haz clic para seleccionarlo; usa Ctrl+C, doble clic o el menú "
+            "contextual para copiarlo."
         )
         header_tooltips = {
             2: "Dueño actual de la tabla",
@@ -1121,6 +1207,13 @@ class MainWindow(QMainWindow):
         self.table.itemChanged.connect(self._selection_changed)
         self.table.cellClicked.connect(self._row_clicked)
         self.table.cellDoubleClicked.connect(self._table_cell_double_clicked)
+        copy_table_name = QAction("Copiar nombre de tabla seleccionado", self.table)
+        copy_table_name.setShortcut(QKeySequence(QKeySequence.StandardKey.Copy))
+        copy_table_name.setShortcutContext(
+            Qt.ShortcutContext.WidgetWithChildrenShortcut
+        )
+        copy_table_name.triggered.connect(self._copy_current_table_name)
+        self.table.addAction(copy_table_name)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._show_table_context_menu)
         self.table.setSortingEnabled(True)
@@ -1132,7 +1225,7 @@ class MainWindow(QMainWindow):
         actions = QHBoxLayout()
         actions.setContentsMargins(14, 10, 14, 10)
         actions.setSpacing(8)
-        self.selection_label = QLabel("0 seleccionadas")
+        self.selection_label = QLabel("0  TABLAS EN LOTE")
         self.selection_label.setObjectName("SelectionCount")
         actions.addWidget(self.selection_label)
         actions.addStretch(1)
@@ -1181,20 +1274,7 @@ class MainWindow(QMainWindow):
         command_bar.setLayout(actions)
         table_layout.addWidget(command_bar)
 
-        workspace = QSplitter(Qt.Orientation.Horizontal)
-        workspace.setObjectName("WorkspaceSplitter")
-        workspace.setChildrenCollapsible(False)
-        workspace.addWidget(table_shell)
-        workspace.addWidget(self._build_inspector())
-        workspace.setStretchFactor(0, 1)
-        workspace.setStretchFactor(1, 0)
-        workspace.setSizes([960, 280])
-        layout.addWidget(workspace, 1)
-        self.table.currentCellChanged.connect(
-            lambda current_row, current_column, previous_row, previous_column: self._update_inspector(
-                current_row
-            )
-        )
+        layout.addWidget(table_shell, 1)
         return page
 
     def _build_catalog_empty_state(self) -> QWidget:
@@ -1209,18 +1289,8 @@ class MainWindow(QMainWindow):
         mark.setObjectName("CatalogEmptyMark")
         mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
         mark.setFixedSize(54, 54)
-        mark_pixmap = create_keeper_app_icon().pixmap(42, 42)
-        if mark_pixmap.isNull():
-            mark.setText("K/")
-        else:
-            mark.setPixmap(
-                mark_pixmap.scaled(
-                    42,
-                    42,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-            )
+        mark.setPixmap(QPixmap.fromImage(render_keeper_brand(128)))
+        mark.setScaledContents(True)
         layout.addWidget(mark, 0, Qt.AlignmentFlag.AlignHCenter)
 
         self.catalog_empty_title = QLabel("Sin información para este DSN")
@@ -1345,8 +1415,8 @@ class MainWindow(QMainWindow):
         layout.addLayout(radar, 2)
 
         total = self._signal_cell("0", "TABLAS", "#31D7F4")
-        soon = self._signal_cell("0", "PLANIFICAR", "#FFBE55")
-        stats = self._signal_cell("0", "STATS PEND.", "#A78BFA")
+        soon = self._signal_cell("0", "PLANIFICAR", "#FFBE55", filter_key="plan")
+        stats = self._signal_cell("0", "STATS PEND.", "#A78BFA", filter_key="stats")
         volume = self._signal_cell("0.00 GB", "VOLUMEN TOTAL", "#49D9A8")
         selected_volume = self._signal_cell(
             "0.00 GB", "LOTE SELECCIONADO", "#F58CCB"
@@ -1386,10 +1456,18 @@ class MainWindow(QMainWindow):
         layout.addWidget(policy, 2)
         return deck
 
-    @staticmethod
-    def _signal_cell(value: str, label: str, accent: str):
-        cell = QFrame()
+    def _signal_cell(self, value: str, label: str, accent: str, *, filter_key: str = ""):
+        cell = QPushButton() if filter_key else QFrame()
         cell.setObjectName("SignalCell")
+        if filter_key:
+            cell.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+            cell.setCheckable(True)
+            cell.setAccessibleName("Filtrar por " + label)
+            cell.setToolTip("Pulse para aplicar o quitar este filtro")
+            cell.setCursor(Qt.CursorShape.PointingHandCursor)
+            cell.clicked.connect(
+                lambda checked: self._set_catalog_filter(filter_key if checked else "")
+            )
         cell.setStyleSheet(
             "#SignalCell { border-top: 2px solid %s; }" % accent
         )
@@ -1400,6 +1478,9 @@ class MainWindow(QMainWindow):
         value_label.setObjectName("SignalValue")
         label_widget = QLabel(label)
         label_widget.setObjectName("SignalLabel")
+        if filter_key:
+            value_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            label_widget.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         layout.addWidget(value_label)
         layout.addWidget(label_widget)
         return cell, value_label
@@ -1589,6 +1670,21 @@ class MainWindow(QMainWindow):
         self.queue_table.itemSelectionChanged.connect(self._queue_selection_changed)
         layout.addWidget(self.queue_table, 1)
 
+        self.queue_issue_frame = QFrame()
+        self.queue_issue_frame.setObjectName("QueueIssue")
+        issue_layout = QHBoxLayout(self.queue_issue_frame)
+        issue_layout.setContentsMargins(10, 4, 6, 4)
+        self.queue_issue_label = QLabel()
+        self.queue_issue_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.queue_issue_label.setWordWrap(True)
+        self.queue_issue_button = QPushButton("Ver recuperación")
+        self.queue_issue_button.setMinimumWidth(self.queue_issue_button.sizeHint().width())
+        self.queue_issue_button.clicked.connect(self._open_queue_issue)
+        issue_layout.addWidget(self.queue_issue_label, 1)
+        issue_layout.addWidget(self.queue_issue_button)
+        self.queue_issue_frame.hide()
+        layout.addWidget(self.queue_issue_frame)
+
         actions = QHBoxLayout()
         self.queue_cancel_selected = QPushButton("Cancelar selección")
         self.queue_cancel_selected.clicked.connect(self._cancel_selected_pending)
@@ -1618,14 +1714,15 @@ class MainWindow(QMainWindow):
         trace_hint.setObjectName("PageSubtitle")
         self.recovery_count_label = QLabel("0 POR RECUPERAR")
         self.recovery_count_label.setObjectName("RecoveryCount")
-        self.recovery_button = QPushButton("↺  Recuperar ahora")
+        self.recovery_button = QPushButton("↺  Recuperar selección")
         self.recovery_button.setProperty("recovery", True)
         self.recovery_button.clicked.connect(lambda: self._start_recovery(False))
-        self.recovery_discard_button = QPushButton("Descartar pendientes")
+        self.recovery_discard_button = QPushButton("Descartar selección")
         self.recovery_discard_button.setProperty("danger", True)
         self.recovery_discard_button.setToolTip(
-            "Cancelar avisos de recuperación obsoletos sin ejecutar SQL en Impala"
+            "Descartar únicamente la recuperación seleccionada en Historial"
         )
+        self.recovery_button.setEnabled(False)
         self.recovery_discard_button.setEnabled(False)
         self.recovery_discard_button.clicked.connect(
             self._dismiss_pending_recoveries
@@ -1666,6 +1763,7 @@ class MainWindow(QMainWindow):
                 "Fallido",
                 "En ejecución",
                 "Recuperación pendiente",
+                "Interrumpido",
                 "Revertido",
                 "Descartado",
             )
@@ -1677,6 +1775,7 @@ class MainWindow(QMainWindow):
                 "failed",
                 "running",
                 "recovery_required",
+                "interrupted",
                 "rolled_back",
                 "canceled",
             )
@@ -1797,6 +1896,11 @@ class MainWindow(QMainWindow):
         detail_header.addStretch(1)
         detail_header.addWidget(close_detail)
         detail_layout.addLayout(detail_header)
+        self.history_recovery_context = QLabel()
+        self.history_recovery_context.setTextFormat(Qt.TextFormat.PlainText)
+        self.history_recovery_context.setObjectName("HistoryDetailTitle")
+        self.history_recovery_context.setWordWrap(True)
+        detail_layout.addWidget(self.history_recovery_context)
         self.history_detail_log = QTextEdit()
         self.history_detail_log.setObjectName("HistoryDetailLog")
         self.history_detail_log.setReadOnly(True)
@@ -2262,6 +2366,15 @@ class MainWindow(QMainWindow):
         self.terminal_live_label = QLabel("PINNED · IDLE")
         self.terminal_live_label.setObjectName("TerminalLive")
         header_layout.addWidget(self.terminal_live_label)
+        self.terminal_visibility_button = QPushButton("▾  Ocultar")
+        self.terminal_visibility_button.setFixedHeight(27)
+        self.terminal_visibility_button.setToolTip(
+            "Ocultar la consola y dejar todo el espacio al contenido (Ctrl+J)"
+        )
+        self.terminal_visibility_button.clicked.connect(
+            self._toggle_terminal_visibility
+        )
+        header_layout.addWidget(self.terminal_visibility_button)
         self.terminal_fullscreen_button = QPushButton("⛶  Expandir")
         self.terminal_fullscreen_button.setFixedHeight(27)
         self.terminal_fullscreen_button.setMinimumWidth(88)
@@ -2343,6 +2456,11 @@ class MainWindow(QMainWindow):
         if self._terminal_expanded:
             self._restore_terminal_workspace()
             return
+        self._save_workspace_preferences()
+        self._terminal_was_visible_before_expand = self._terminal_content_visible()
+        if not self._terminal_was_visible_before_expand:
+            self.terminal_frame.show()
+            self.main_splitter.setSizes(self._terminal_visible_sizes)
         self._terminal_expanded = True
         self._terminal_splitter_sizes = self.main_splitter.sizes()
         self._terminal_previous_window_state = self.windowState()
@@ -2375,11 +2493,58 @@ class MainWindow(QMainWindow):
             self.showMaximized()
         else:
             self.showNormal()
-        sizes = self._terminal_splitter_sizes or [490, 385]
-        QTimer.singleShot(0, lambda: self.main_splitter.setSizes(sizes))
+        sizes = self._terminal_splitter_sizes or self._terminal_visible_sizes
+
+        def restore_splitter() -> None:
+            self.main_splitter.setSizes(sizes)
+            if not self._terminal_was_visible_before_expand:
+                self.terminal_frame.hide()
+            self._sync_terminal_visibility_controls()
+
+        QTimer.singleShot(0, restore_splitter)
+
+    def _terminal_splitter_moved(self, *_args) -> None:
+        if self._terminal_expanded or not self.terminal_frame.isVisible():
+            return
+        sizes = self.main_splitter.sizes()
+        if len(sizes) >= 2 and sizes[1] > 0:
+            self._terminal_visible_sizes = list(sizes)
+        self._sync_terminal_visibility_controls()
+
+    def _terminal_content_visible(self) -> bool:
+        if not self.terminal_frame.isVisible():
+            return False
+        sizes = self.main_splitter.sizes()
+        return len(sizes) >= 2 and sizes[1] > 0
+
+    def _sync_terminal_visibility_controls(self) -> None:
+        visible = self._terminal_content_visible()
+        if hasattr(self, "footer_terminal_toggle"):
+            self.footer_terminal_toggle.setText(
+                "▾  Ocultar consola" if visible else "▴  Mostrar consola"
+            )
+        if hasattr(self, "terminal_visibility_button"):
+            self.terminal_visibility_button.setText("▾  Ocultar")
+
+    def _toggle_terminal_visibility(self) -> None:
+        if self._terminal_expanded:
+            self._restore_terminal_workspace()
+            QTimer.singleShot(0, self._toggle_terminal_visibility)
+            return
+        if self._terminal_content_visible():
+            sizes = self.main_splitter.sizes()
+            if len(sizes) >= 2 and sizes[1] > 0:
+                self._terminal_visible_sizes = list(sizes)
+            self.terminal_frame.hide()
+        else:
+            self.terminal_frame.show()
+            QTimer.singleShot(
+                0, lambda: self.main_splitter.setSizes(self._terminal_visible_sizes)
+            )
+        self._sync_terminal_visibility_controls()
 
     def _build_tray(self) -> None:
-        self.tray = QSystemTrayIcon(self._app_icon(), self)
+        self.tray = QSystemTrayIcon(self.windowIcon(), self)
         menu = QMenu()
         open_action = QAction("Abrir Keeper", self)
         open_action.triggered.connect(self._restore_window)
@@ -2414,10 +2579,6 @@ class MainWindow(QMainWindow):
         self.tray.messageClicked.connect(self._open_reminder_center)
         if QSystemTrayIcon.isSystemTrayAvailable():
             self.tray.show()
-
-    @staticmethod
-    def _app_icon() -> QIcon:
-        return create_keeper_app_icon()
 
     def complete_startup(self) -> None:
         """Finish non-critical initialization after the first window paint."""
@@ -2744,6 +2905,19 @@ class MainWindow(QMainWindow):
                 "este catálogo: {}. No es la hora en que Keeper sincronizó."
                 .format(measured_at.replace("T", " "))
             )
+            age, limit = self.runtime.catalog_measurement_age(
+                self.runtime.settings.impala.dsn, measured_at
+            )
+            if age is None or age > limit:
+                tone = "stale"
+                text = (
+                    "{} · ATRASO {} d".format(measurement_date, age)
+                    if age is not None
+                    else "MEDICIÓN SIN VALIDAR"
+                )
+                tooltip += (
+                    "\nAutomáticas en espera · tolerancia del DSN: {} días.".format(limit)
+                )
         elif state == "syncing":
             text = "DATOS AL · CONSULTANDO…"
             tone = "syncing"
@@ -2760,16 +2934,23 @@ class MainWindow(QMainWindow):
             tooltip = "Sin una fecha de medición validada para el contexto actual."
         self.catalog_measurement_label.setText(text)
         self.catalog_measurement_label.setToolTip(tooltip)
-        self.catalog_measurement_label.setProperty("tone", tone)
-        self.catalog_measurement_label.style().unpolish(
-            self.catalog_measurement_label
-        )
-        self.catalog_measurement_label.style().polish(
-            self.catalog_measurement_label
-        )
+        if self.catalog_measurement_label.property("tone") != tone:
+            self.catalog_measurement_label.setProperty("tone", tone)
+            self.catalog_measurement_label.style().unpolish(self.catalog_measurement_label)
+            self.catalog_measurement_label.style().polish(self.catalog_measurement_label)
 
-    def _visible_entries(self) -> List[CatalogEntry]:
-        entries = self._owner_entries()
+    def _set_catalog_filter(self, filter_key: str) -> None:
+        self._catalog_filter = filter_key
+        self.metric_soon[0].setChecked(filter_key == "plan")
+        self.metric_stats[0].setChecked(filter_key == "stats")
+        self._refresh_table()
+
+    def _visible_entries(self, entries: List[CatalogEntry]) -> List[CatalogEntry]:
+        if self._catalog_filter == "plan":
+            start = self.runtime.settings.risk_window_start_day
+            entries = [entry for entry in entries if 10 <= entry.age_days < start]
+        elif self._catalog_filter == "stats":
+            entries = [entry for entry in entries if entry.stats_state != "current"]
         search = self.search.text().strip().casefold()
         if search:
             entries = [entry for entry in entries if search in entry.table_name.casefold()]
@@ -3582,6 +3763,12 @@ class MainWindow(QMainWindow):
             state_key = "paused"
             state = "Pausada"
             detail = "La política global está pausada; la estrella se conserva"
+        elif decision is not None and (decision.due or decision.rearm) and (
+            issue := self.runtime.catalog_measurement_issue(candidate.dsn, entry.measured_at)
+        ):
+            state_key = "blocked"
+            state = "Bloqueada"
+            detail = issue
         else:
             if decision is not None and decision.due:
                 if window.open:
@@ -4117,6 +4304,7 @@ class MainWindow(QMainWindow):
             self._populate_dsns()
         self._active_owner = entry.owner
         self._populate_owners(entry.owner)
+        self._set_catalog_filter("")
         self.search.clear()
         self._navigate(0)
         self._refresh_table()
@@ -4231,6 +4419,11 @@ class MainWindow(QMainWindow):
             "Identificador copiado: {}".format(table_name), 3500
         )
 
+    def _copy_current_table_name(self) -> None:
+        if self.table.currentColumn() != 1:
+            return
+        self._copy_table_name(self.table.currentRow())
+
     def _table_cell_double_clicked(self, row: int, column: int) -> None:
         if column == 1:
             self._copy_table_name(row)
@@ -4267,9 +4460,18 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "table"):
             return
         source_state, _ = self._catalog_source_state()
+        scope = (
+            self.runtime.settings.impala.dsn.strip().casefold(),
+            self._active_owner.strip().casefold(),
+        )
+        if scope != self._catalog_selection_scope:
+            self._marked_table_names.clear()
+            self._catalog_selection_scope = scope
+        rows = self._owner_entries() if source_state == "ready" else []
         if source_state == "ready":
             self.catalog_stack.setCurrentWidget(self.table)
-            entries = self._visible_entries()
+            self._marked_table_names.intersection_update(row.table_name for row in rows)
+            entries = self._visible_entries(rows)
         elif source_state == "syncing":
             self._show_catalog_syncing_state()
             entries = []
@@ -4279,11 +4481,6 @@ class MainWindow(QMainWindow):
         active_table = ""
         if self.table.currentRow() >= 0 and self.table.item(self.table.currentRow(), 1):
             active_table = self._table_name_at_row(self.table.currentRow())
-        previously_checked = {
-            self._table_name_at_row(row)
-            for row in range(self.table.rowCount())
-            if self._is_selection_checked(self.table.item(row, 0))
-        }
         self._entries_by_name = {entry.table_name: entry for entry in entries}
         sort_column = self.table.horizontalHeader().sortIndicatorSection()
         sort_order = self.table.horizontalHeader().sortIndicatorOrder()
@@ -4305,7 +4502,7 @@ class MainWindow(QMainWindow):
                 | Qt.ItemFlag.ItemIsSelectable
             )
             self._set_selection_checked(
-                check, entry.table_name in previously_checked
+                check, entry.table_name in self._marked_table_names
             )
             self.table.setItem(row, 0, check)
             risk = self._classify_entry(entry)
@@ -4379,7 +4576,7 @@ class MainWindow(QMainWindow):
         )
         if active_row >= 0:
             self.table.setCurrentCell(active_row, 1)
-        self._update_metrics(entries)
+        self._update_metrics(rows)
         self._selection_changed()
         self._update_inspector(active_row)
         pending = self.runtime.catalog.pending_changes(
@@ -4434,14 +4631,7 @@ class MainWindow(QMainWindow):
         }[risk]
         self.table.item(row, 7).setForeground(QBrush(QColor(risk_color)))
 
-    def _update_metrics(self, entries: Iterable[CatalogEntry]) -> None:
-        try:
-            rows = self.runtime.catalog.list_for_owner(
-                self._active_owner,
-                self.runtime.settings.impala.dsn,
-            )
-        except InvalidIdentifierError:
-            rows = list(entries)
+    def _update_metrics(self, rows: List[CatalogEntry]) -> None:
         risk_start = self.runtime.settings.risk_window_start_day
         recreate = sum(1 for entry in rows if entry.age_days >= risk_start)
         soon = sum(1 for entry in rows if 10 <= entry.age_days < risk_start)
@@ -4464,6 +4654,11 @@ class MainWindow(QMainWindow):
         if column == self.AUTOMATIC_COLUMN:
             self._edit_automatic_candidate(row)
             return
+        if column == 1:
+            self.statusBar().showMessage(
+                "Nombre seleccionado · Ctrl+C o doble clic para copiar", 3500
+            )
+            return
         if column != 0:
             return
         item = self.table.item(row, 0)
@@ -4475,15 +4670,11 @@ class MainWindow(QMainWindow):
         self._selection_changed()
 
     def _toggle_all_visible(self) -> None:
-        should_check = any(
-            not self._is_selection_checked(self.table.item(row, 0))
-            for row in range(self.table.rowCount())
-        )
+        items = [self.table.item(row, 0) for row in range(self.table.rowCount())]
+        should_check = any(not self._is_selection_checked(item) for item in items)
         self.table.blockSignals(True)
-        for row in range(self.table.rowCount()):
-            self._set_selection_checked(
-                self.table.item(row, 0), should_check
-            )
+        for item in items:
+            self._set_selection_checked(item, should_check)
         self.table.blockSignals(False)
         self._selection_changed()
 
@@ -4500,9 +4691,24 @@ class MainWindow(QMainWindow):
 
     def _selection_changed(self, item=None) -> None:
         selected_entries = self._selected_entries()
+        self._marked_table_names.difference_update(self._entries_by_name)
+        self._marked_table_names.update(entry.table_name for entry in selected_entries)
         count = len(selected_entries)
+        hidden = (
+            len(self._marked_table_names) - count
+            if self.catalog_stack.currentWidget() is self.table
+            else 0
+        )
         self.selection_label.setText(
-            "{}  TABLA{} EN LOTE".format(count, "" if count == 1 else "S")
+            "{}  TABLA{} EN LOTE{}".format(
+                count,
+                "" if count == 1 else "S",
+                " · {} OCULTAS".format(hidden) if hidden else "",
+            )
+        )
+        self.selection_label.setToolTip(
+            "Las tablas ocultas conservan su marca. El lote incluye las marcadas visibles."
+            if hidden else ""
         )
         selected_size = sum(entry.size_gb for entry in selected_entries)
         self.metric_selected_volume[1].setText("{:.2f} GB".format(selected_size))
@@ -4924,6 +5130,18 @@ class MainWindow(QMainWindow):
         if self._busy:
             self._update_queue_progress()
             return
+        automatic_scopes = {
+            (item.source_dsn.casefold(), item.entry.owner.casefold())
+            for item in self.operation_queue.snapshot()
+            if item.operation == "recreate"
+            and item.status in {"pending", "running"}
+            and item.options.get("_automatic_recreation")
+        }
+        fresh_automatic_scopes = {
+            (dsn, owner)
+            for dsn, owner in automatic_scopes
+            if not self.runtime.automatic_catalog_issue(owner, dsn)
+        }
         available = self.operation_queue.take_available(
             self.runtime.settings.max_parallel_jobs,
             len(self._queue_workers),
@@ -4934,6 +5152,7 @@ class MainWindow(QMainWindow):
             },
             self.runtime.queue_limits_by_dsn(),
             self.runtime.dispatchable_dsns(),
+            fresh_automatic_scopes=fresh_automatic_scopes,
         )
         for item in available:
             cancellation = CancellationToken()
@@ -5323,6 +5542,100 @@ class MainWindow(QMainWindow):
         self.queue_retry_button.setEnabled(
             any(item.status == "failed" for item in failed_items)
         )
+        issue = self._queue_issue(selected_items[0]) if len(selected_items) == 1 else None
+        if issue is not None:
+            description, action, _ = issue
+            self.queue_issue_label.setText(description)
+            self.queue_issue_button.setText(action)
+        self.queue_issue_frame.setVisible(issue is not None)
+
+    def _queue_issue(self, item: QueueItem) -> Optional[tuple[str, str, str]]:
+        if item.status not in {"pending", "failed", "canceled"}:
+            return None
+        if item.operation == "recreate" and item.status in {"failed", "canceled"}:
+            recovery = self.runtime.pending_recovery_for_table(
+                item.entry.table_name, item.source_dsn
+            )
+            if recovery and (
+                recovery["id"] == item.job_id
+                or (
+                    not item.job_id
+                    and str((recovery.get("request") or {}).get("source_dsn") or "")
+                    .casefold() == item.source_dsn.casefold()
+                )
+            ):
+                return (
+                    "Recreación interrumpida · Revise el punto de recuperación",
+                    "Ver recuperación",
+                    recovery["id"],
+                )
+        if item.status != "canceled":
+            if not item.source_dsn:
+                return ("DSN original sin registrar", "Ver conexión", "")
+            profile = self.runtime.settings.profile_for_dsn(item.source_dsn)
+            if profile is None or not profile.enabled:
+                return ("Perfil ODBC sin habilitar · " + item.source_dsn, "Ver conexión", "")
+            if not self.runtime.dsn_is_available(item.source_dsn):
+                return ("DSN no disponible · " + item.source_dsn, "Ver conexión", "")
+        if item.status == "pending" and item.options.get("_automatic_recreation"):
+            issue = self.runtime.automatic_catalog_issue(item.entry.owner, item.source_dsn)
+            if issue:
+                return (issue, "Ver conexión", "")
+        if item.status == "failed":
+            kind = classify_impala_failure(item.error)
+            description = {
+                FailureKind.DSN: "No se pudo abrir el DSN del trabajo",
+                FailureKind.AUTHENTICATION: "La sesión de Impala requiere autenticación",
+                FailureKind.PERMISSION: "Impala rechazó los permisos de la operación",
+                FailureKind.CONNECTION: "Se perdió la conexión con Impala",
+                FailureKind.TIMEOUT: "Se agotó el tiempo de espera",
+                FailureKind.LOCKED: "La tabla está bloqueada",
+                FailureKind.SOURCE: "Impala rechazó la tabla o la consulta",
+            }.get(kind, "La operación quedó incompleta")
+            if kind is FailureKind.DSN:
+                return (description, "Ver conexión", "")
+            return (description, "Ver detalle", item.job_id)
+        return None
+
+    def _open_queue_issue(self) -> None:
+        selected = self._selected_queue_ids()
+        if len(selected) != 1:
+            return
+        try:
+            item = self.operation_queue.item(selected[0])
+        except KeyError:
+            return
+        issue = self._queue_issue(item)
+        if issue is None:
+            return
+        description, action, job_id = issue
+        if job_id and self.runtime.journal.get_job(job_id):
+            self._navigate(2, history_job_id=job_id)
+            return
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Keeper · " + action.removeprefix("Ver ").capitalize())
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText(description)
+        reference = "DSN: {}\nTabla: {}".format(item.source_dsn, item.entry.table_name)
+        if action == "Ver conexión":
+            profile = self.runtime.settings.profile_for_dsn(item.source_dsn)
+            guidance = (
+                "El trabajo puede continuar cuando Keeper valide una medición vigente para este DSN."
+                if item.status == "pending"
+                and item.options.get("_automatic_recreation")
+                and profile is not None
+                and profile.enabled
+                and self.runtime.dsn_is_available(item.source_dsn)
+                else "Revise el DSN instalado y su perfil en Configuración > Impala."
+            )
+        else:
+            guidance = operation_failure_message(
+                item.error, operation=item.operation, table_name=item.entry.table_name
+            ).message
+        dialog.setInformativeText(reference + "\n\n" + guidance)
+        if item.error:
+            dialog.setDetailedText(item.error)
+        dialog.exec()
 
     def _queue_selection_changed(self) -> None:
         self._update_queue_actions()
@@ -5518,16 +5831,7 @@ class MainWindow(QMainWindow):
                     and not self._queue_workers
                     and not active_jobs
                 )
-        if hasattr(self, "recovery_button"):
-            has_recoveries = bool(self.runtime.pending_recoveries())
-            self.recovery_button.setEnabled(
-                not self._busy
-                and not self._queue_workers
-                and has_recoveries
-            )
-            self.recovery_discard_button.setEnabled(
-                not self._busy and not self._queue_workers and has_recoveries
-            )
+        self._update_recovery_actions()
         self._update_execution_footer()
 
     def _update_execution_footer(self) -> None:
@@ -5606,38 +5910,65 @@ class MainWindow(QMainWindow):
                 self.elapsed_time_label.style().polish(self.elapsed_time_label)
         self._update_execution_footer()
 
+    def _selected_history_job_id(self) -> str:
+        rows = self.history_table.selectionModel().selectedRows()
+        return self._history_job_id_at(rows[0].row()) if rows else ""
+
+    def _update_recovery_actions(self) -> None:
+        if not hasattr(self, "history_table"):
+            return
+        recoveries = self.runtime.pending_recoveries()
+        self.recovery_count_label.setText("{} POR RECUPERAR".format(len(recoveries)))
+        job_id = self._selected_history_job_id()
+        recovery = next((item for item in recoveries if item["id"] == job_id), None)
+        request = (recovery or {}).get("request") or {}
+        dsn = str(request.get("source_dsn") or "").strip()
+        can_act = recovery is not None and not self._busy and not self._queue_workers
+        can_recover = bool(dsn and self.runtime.dsn_is_available(dsn))
+        self.recovery_discard_button.setEnabled(can_act)
+        self.recovery_button.setEnabled(can_act and can_recover)
+        self.recovery_button.setToolTip(
+            "Seleccione una recuperación en el Historial"
+            if recovery is None
+            else "La recuperación requiere que esté disponible el DSN original: {}".format(
+                dsn or "no registrado"
+            )
+        )
+
     def _dismiss_pending_recoveries(self) -> None:
         if self._busy or self._queue_workers:
             return
-        recoveries = self.runtime.pending_recoveries()
-        if not recoveries:
+        job_id = self._selected_history_job_id()
+        recovery = next(
+            (item for item in self.runtime.pending_recoveries() if item["id"] == job_id),
+            None,
+        )
+        if recovery is None:
             self._refresh_history()
             return
+        dsn = (recovery.get("request") or {}).get("source_dsn") or "No registrado"
         dialog = QMessageBox(self)
         dialog.setWindowTitle("Keeper · Descartar recuperaciones")
         dialog.setIcon(QMessageBox.Icon.Warning)
-        dialog.setText(
-            "¿Descartar {} recuperación(es) pendiente(s)?".format(
-                len(recoveries)
-            )
-        )
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText("¿Descartar la recuperación de {}?\nDSN: {}".format(
+            recovery["table_name"], dsn
+        ))
         dialog.setInformativeText(
-            "Keeper dejará de reintentarlas y las conservará en el Historial "
-            "como descartadas.\n\nEsta acción no ejecuta SQL ni elimina tablas "
+            "Keeper dejará de reintentar este trabajo y lo conservará en el Historial "
+            "como descartado.\n\nEsta acción no ejecuta SQL ni elimina tablas "
             "temporales o backups en Impala. Úsela únicamente para registros "
             "obsoletos que ya fueron revisados."
         )
         dismiss_button = dialog.addButton(
-            "Descartar recuperaciones",
+            "Descartar recuperación",
             QMessageBox.ButtonRole.DestructiveRole,
         )
         dialog.addButton(QMessageBox.StandardButton.Cancel)
         dialog.exec()
-        if dialog.clickedButton() is not dismiss_button:
+        if dialog.clickedButton() is not dismiss_button or self._busy or self._queue_workers:
             return
-        dismissed = self.runtime.dismiss_pending_recoveries(
-            str(recovery.get("id") or "") for recovery in recoveries
-        )
+        dismissed = self.runtime.dismiss_pending_recoveries((job_id,))
         for recovery in dismissed:
             request = recovery.get("request") or {}
             source_dsn = str(request.get("source_dsn") or "").strip()
@@ -5668,6 +5999,14 @@ class MainWindow(QMainWindow):
 
     def _start_recovery(self, automatic: bool = False) -> None:
         recoveries = self.runtime.pending_recoveries(automatic_only=automatic)
+        if not automatic:
+            job_id = self._selected_history_job_id()
+            recoveries = [recovery for recovery in recoveries if recovery["id"] == job_id]
+            if recoveries:
+                dsn = str((recoveries[0].get("request") or {}).get("source_dsn") or "")
+                if not dsn or not self.runtime.dsn_is_available(dsn):
+                    self._update_recovery_actions()
+                    return
         if self._busy or self._queue_workers or not recoveries:
             return
         self._last_recovery_attempt_at = datetime.now()
@@ -5695,6 +6034,7 @@ class MainWindow(QMainWindow):
             lambda: self.runtime.recover_recreations(
                 event_sink=self.bridge.engine_event.emit,
                 include_manual=not automatic,
+                job_ids=tuple(recovery["id"] for recovery in recoveries),
             )
         )
         worker.signals.result.connect(self._recovery_completed)
@@ -6005,16 +6345,6 @@ class MainWindow(QMainWindow):
         self.temporary_database_input.setEnabled(not busy)
         if hasattr(self, "catalog_empty_retry"):
             self.catalog_empty_retry.setEnabled(not busy)
-        if hasattr(self, "recovery_button"):
-            has_recoveries = bool(self.runtime.pending_recoveries())
-            self.recovery_button.setEnabled(
-                not busy
-                and not self._queue_workers
-                and has_recoveries
-            )
-            self.recovery_discard_button.setEnabled(
-                not busy and not self._queue_workers and has_recoveries
-            )
         self._update_live_indicator()
         self._selection_changed()
         if busy:
@@ -6450,30 +6780,28 @@ class MainWindow(QMainWindow):
                 ),
             )
 
-    def _refresh_history(self) -> None:
+    def _refresh_history(self, *, focus_job_id: str = "") -> None:
         self._refresh_history_filters()
         try:
             jobs = self.runtime.journal.list_jobs(**self._history_filters())
         except ValueError:
-            self.statusBar().showMessage(
-                "Use fechas válidas en formato YYYY-MM-DD", 7000
-            )
-            return
-        pending_recoveries = len(self.runtime.pending_recoveries())
-        self.recovery_count_label.setText(
-            "{} POR RECUPERAR".format(pending_recoveries)
-        )
-        self.recovery_button.setEnabled(
-            not self._busy and not self._queue_workers and pending_recoveries > 0
-        )
-        self.recovery_discard_button.setEnabled(
-            not self._busy and not self._queue_workers and pending_recoveries > 0
-        )
+            if focus_job_id:
+                jobs = []
+            else:
+                self.statusBar().showMessage(
+                    "Use fechas válidas en formato YYYY-MM-DD", 7000
+                )
+                return
+        selected_id = focus_job_id or self._selected_history_job_id()
+        if focus_job_id and not any(job["id"] == focus_job_id for job in jobs):
+            jobs = self.runtime.journal.list_jobs(job_id=focus_job_id) + jobs
         self._visible_history_jobs = jobs
         self._history_job_ids = [job["id"] for job in jobs]
         sort_column = self.history_table.horizontalHeader().sortIndicatorSection()
         sort_order = self.history_table.horizontalHeader().sortIndicatorOrder()
         sorting_enabled = self.history_table.isSortingEnabled()
+        self.history_table.blockSignals(True)
+        self.history_table.clearSelection()
         self.history_table.setSortingEnabled(False)
         self.history_table.setRowCount(len(jobs))
         labels = {
@@ -6536,6 +6864,7 @@ class MainWindow(QMainWindow):
         self.history_table.setSortingEnabled(sorting_enabled)
         if sorting_enabled and sort_column >= 0:
             self.history_table.sortItems(sort_column, sort_order)
+        self.history_table.blockSignals(False)
         if self._history_detail_job_id not in self._history_job_ids:
             self._close_history_detail()
         elif self.history_detail_frame.isVisible():
@@ -6550,6 +6879,15 @@ class MainWindow(QMainWindow):
             if marker:
                 marker.setText("▾")
         self._history_selection_changed()
+        if selected_id:
+            for row in range(self.history_table.rowCount()):
+                if self._history_job_id_at(row) == selected_id:
+                    self.history_table.setCurrentCell(row, 1)
+                    if focus_job_id:
+                        self.history_table.scrollToItem(self.history_table.item(row, 1))
+                        if self._history_detail_job_id != focus_job_id:
+                            self._show_job_logs(row, 1)
+                    break
 
     def _refresh_history_filters(self) -> None:
         for combo, column, placeholder in (
@@ -6644,6 +6982,7 @@ class MainWindow(QMainWindow):
         self.history_detail_button.setEnabled(
             bool(self.history_table.selectionModel().selectedRows())
         )
+        self._update_recovery_actions()
 
     def _toggle_selected_history_detail(self) -> None:
         selected = self.history_table.selectionModel().selectedRows()
@@ -6711,6 +7050,26 @@ class MainWindow(QMainWindow):
                 len(logs),
             )
         )
+        recovery = next(
+            (item for item in self.runtime.pending_recoveries() if item["id"] == job_id),
+            None,
+        )
+        if recovery:
+            stage = {
+                "planned": "Preparación",
+                "staging": "Copia en curso",
+                "staged": "Copia preparada",
+                "original_backed_up": "Original respaldada",
+                "cutover": "Intercambio",
+                "verified": "Verificación",
+                "rolling_back": "Reversión",
+                "manual_review": "Revisión manual",
+            }.get(recovery["state"], recovery["state"])
+            dsn = (recovery.get("request") or {}).get("source_dsn") or "No registrado"
+            self.history_recovery_context.setText(
+                "{} · DSN {} · Etapa registrada: {}".format(recovery["table_name"], dsn, stage)
+            )
+        self.history_recovery_context.setVisible(recovery is not None)
         self.history_detail_log.setPlainText(
             "\n".join(lines) if lines else "Este trabajo no tiene eventos registrados."
         )
@@ -6879,6 +7238,8 @@ class MainWindow(QMainWindow):
             return
         self._restore_window()
         self._navigate(0)
+        self._marked_table_names.clear()
+        self._set_catalog_filter("")
         self.search.clear()
         first_row = -1
         self.table.blockSignals(True)
@@ -6900,6 +7261,8 @@ class MainWindow(QMainWindow):
             self._active_owner = self._active_reminder_owner
             self._populate_owners(self._active_owner)
         self._navigate(0)
+        self._marked_table_names.clear()
+        self._set_catalog_filter("")
         self.search.clear()
         first_row = -1
         self.table.blockSignals(True)
@@ -7285,6 +7648,7 @@ class MainWindow(QMainWindow):
             self.refresh_catalog(self._active_owner)
 
     def _scheduled_tick(self) -> None:
+        self._refresh_catalog_measurement_label()
         now = datetime.now()
         recovery_due = (
             self._last_recovery_attempt_at is None
@@ -7471,6 +7835,7 @@ class MainWindow(QMainWindow):
             if item.operation == "recreate"
             and item.status in {"pending", "running", "canceling"}
         }
+        catalog_issues: Dict[tuple[str, str], str] = {}
         for candidate in policy.candidates:
             candidate_key = (
                 candidate.dsn.casefold(),
@@ -7478,6 +7843,15 @@ class MainWindow(QMainWindow):
             )
             entry = entries_by_key.get(candidate_key)
             if entry is None:
+                continue
+            scope = (candidate_key[0], entry.owner.casefold())
+            if scope not in catalog_issues:
+                catalog_issues[scope] = self.runtime.automatic_catalog_issue(
+                    entry.owner, candidate.dsn
+                )
+            if catalog_issues[scope] or self.runtime.catalog_measurement_issue(
+                candidate.dsn, entry.measured_at
+            ):
                 continue
             if candidate.owner != entry.owner:
                 candidate.owner = entry.owner
@@ -7687,7 +8061,9 @@ class MainWindow(QMainWindow):
         if self._terminal_expanded:
             self.showFullScreen()
         else:
-            self.showMaximized()
+            self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+            self.show()
+            self._sync_terminal_visibility_controls()
         self.raise_()
         self.activateWindow()
 
@@ -7714,6 +8090,7 @@ class MainWindow(QMainWindow):
             and self.tray.isVisible()
         ):
             event.ignore()
+            self._save_workspace_preferences()
             self.hide()
             if not self._tray_notice_shown:
                 self.tray.showMessage(

@@ -62,7 +62,7 @@ QStatusBar, #ExecutionFooter {
 #FooterExecutionProgress::chunk { background: #31D7F4; border-radius: 2px; }
 
 /* Navigation rail */
-#Sidebar {
+#Sidebar, #SidebarScroll, #SidebarViewport, #SidebarContent {
     background: #07131F;
     border: none;
 }
@@ -71,13 +71,6 @@ QStatusBar, #ExecutionFooter {
     font-size: 9px;
     font-weight: 800;
     letter-spacing: 2px;
-}
-#BrandMark {
-    background: #31D7F4;
-    color: #07131F;
-    border-radius: 11px;
-    font-size: 18px;
-    font-weight: 900;
 }
 #Brand { color: #F5FAFC; font-size: 20px; font-weight: 800; }
 #BrandSub { color: #77899D; font-size: 9px; font-weight: 700; }
@@ -267,6 +260,10 @@ QPushButton[sidePrimary="true"]:disabled {
     border-radius: 9px;
 }
 #SignalValue { color: #F6FBFD; font-size: 16px; font-weight: 850; }
+QPushButton#SignalCell { padding: 0; min-height: 0; }
+QPushButton#SignalCell:hover,
+QPushButton#SignalCell:checked { background: #1B3B50; }
+QPushButton#SignalCell:checked #SignalLabel { color: #BAECF5; }
 #SignalLabel { color: #768A9D; font-size: 8px; font-weight: 800; }
 #PolicyCell {
     background: #101F30;
@@ -308,6 +305,17 @@ QPushButton[sidePrimary="true"]:disabled {
     background: #DDF6FA;
     border-color: #9CDCE7;
 }
+#CatalogMeasurementPill[tone="stale"] {
+    color: #855300;
+    background: #FFF2D6;
+    border-color: #DBB96B;
+}
+#QueueIssue {
+    background: #FFF6E4;
+    border: 1px solid #E0CA9E;
+    border-radius: 8px;
+}
+#QueueIssue QLabel { color: #5C471E; font-size: 11px; }
 QPushButton[filterActive="true"] {
     color: #08677A;
     background: #DDF6FA;
@@ -591,14 +599,6 @@ QPushButton[conflict="true"]:hover { background: #4A3078; }
     background: #31D7F4;
     border-radius: 8px;
 }
-#CatalogEmptyMark {
-    color: #07131F;
-    background: #31D7F4;
-    border: 1px solid #19BBD7;
-    border-radius: 15px;
-    font-size: 23px;
-    font-weight: 900;
-}
 #CatalogEmptyTitle {
     color: #102433;
     font-size: 19px;
@@ -640,6 +640,12 @@ QTableWidget {
     outline: none;
 }
 QTableWidget::item { padding: 5px 7px; border-bottom: 1px solid #E8EDEF; }
+QTableWidget#CatalogTable::item:selected {
+    color: #073642;
+    background: #C8F1F6;
+    border: 1px solid #14A8C0;
+    font-weight: 800;
+}
 QHeaderView::section {
     background: #F0F4F5;
     color: #536570;
@@ -709,6 +715,11 @@ QHeaderView::section {
     background: transparent;
     width: 10px;
 }
+#MainSplitter::handle {
+    background: #284354;
+    height: 7px;
+}
+#MainSplitter::handle:hover { background: #31D7F4; }
 
 /* Live table inspector */
 #Inspector {
@@ -916,6 +927,20 @@ QTabBar::tab:selected {
     border-color: #284459;
     min-height: 25px;
     padding: 0 9px;
+}
+#FooterTerminalToggle {
+    color: #C7D6DE;
+    background: #102536;
+    border: 1px solid #2A485D;
+    border-radius: 6px;
+    padding: 0 9px;
+    font-size: 9px;
+    font-weight: 800;
+}
+#FooterTerminalToggle:hover {
+    color: #FFFFFF;
+    background: #173348;
+    border-color: #5B7A90;
 }
 #TerminalProgress {
     background: #0B1927;

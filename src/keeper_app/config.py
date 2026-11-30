@@ -30,6 +30,7 @@ AUTOMATIC_RECREATION_OUTCOME_OPTIONS = {
     "rolled_back",
 }
 DEFAULT_TEMPORARY_DATABASE = "proceso"
+DEFAULT_CATALOG_MAX_AGE_DAYS = 2
 
 
 def normalize_temporary_database(value: object) -> str:
@@ -115,6 +116,7 @@ class DsnOperationalProfile:
     max_parallel_recreations: int = 1
     max_parallel_stats: int = 2
     max_parallel_light_operations: int = 4
+    catalog_max_age_days: int = DEFAULT_CATALOG_MAX_AGE_DAYS
 
     def validate(self) -> None:
         self.dsn = str(self.dsn or "").strip()
@@ -138,6 +140,9 @@ class DsnOperationalProfile:
                     "instalada en Windows".format(self.dsn)
                 ) from error
         self.threshold_days = int(self.threshold_days)
+        self.catalog_max_age_days = int(self.catalog_max_age_days)
+        if not 0 <= self.catalog_max_age_days <= 365:
+            raise ValueError("La vigencia del catálogo debe estar entre 0 y 365 días")
         if not 1 <= self.threshold_days <= 9999:
             raise ValueError(
                 "El umbral del perfil {} debe estar entre 1 y 9999 días".format(
@@ -828,6 +833,9 @@ class SettingsStore:
                 ),
                 threshold_days=int(
                     item.get("threshold_days", profile_defaults["threshold_days"])
+                ),
+                catalog_max_age_days=int(
+                    item.get("catalog_max_age_days", DEFAULT_CATALOG_MAX_AGE_DAYS)
                 ),
                 maintenance_window_enabled=bool(
                     item.get(

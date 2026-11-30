@@ -32,7 +32,7 @@ al ejecutable final.
 - Python 3.9.12 de 64 bits.
 - PySide6 Essentials 6.8.3.
 - pyodbc y el controlador ODBC de Impala aprobado por la empresa.
-- PyInstaller 6.22.2 y Pillow 11.3.0 solamente para generar el ejecutable.
+- PyInstaller 6.22.2 solamente para generar el ejecutable.
 
 Las dependencias deben instalarse desde el repositorio corporativo autorizado. Keeper y su
 asistente de compilacion no descargan ni instalan componentes por cuenta propia.

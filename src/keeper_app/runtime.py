@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
@@ -24,6 +25,7 @@ from keeper_engine import (
 
 from .config import (
     AppSettings,
+    DEFAULT_CATALOG_MAX_AGE_DAYS,
     DsnOperationalProfile,
     ImpalaSettings,
     SettingsStore,
@@ -40,6 +42,7 @@ from .impala import (
     validate_impala_dsn,
 )
 from .queueing import OperationQueue
+from .scheduling import catalog_measurement_age_days, timezone_for_name
 
 
 @dataclass(frozen=True)
@@ -483,6 +486,35 @@ class KeeperRuntime:
             if profile.enabled and self.dsn_is_available(profile.dsn)
         )
 
+    def catalog_measurement_age(
+        self, source_dsn: str, measured_at: str
+    ) -> tuple[Optional[int], int]:
+        profile = self.settings.profile_for_dsn(source_dsn)
+        zone = profile.timezone_name if profile else "America/Bogota"
+        limit = profile.catalog_max_age_days if profile else DEFAULT_CATALOG_MAX_AGE_DAYS
+        today = datetime.now(timezone_for_name(zone)).date()
+        return catalog_measurement_age_days(measured_at, today), limit
+
+    def automatic_catalog_issue(self, owner: str, source_dsn: str) -> str:
+        refresh = self.catalog.last_refresh(owner, source_dsn) or {}
+        if (
+            not source_dsn
+            or str(refresh.get("snapshot_dsn") or "").casefold() != source_dsn.casefold()
+            or refresh.get("status") == "unavailable"
+        ):
+            return "Catálogo sin validar para el usuario y DSN del trabajo"
+        return self.catalog_measurement_issue(
+            source_dsn, str(refresh.get("measured_at") or "")
+        )
+
+    def catalog_measurement_issue(self, source_dsn: str, measured_at: str) -> str:
+        age, limit = self.catalog_measurement_age(source_dsn, measured_at)
+        if age is None:
+            return "Fecha de medición sin validar"
+        if age > limit:
+            return "Medición atrasada · {} días (límite: {})".format(age, limit)
+        return ""
+
     def pending_recoveries(
         self,
         *,
@@ -507,7 +539,7 @@ class KeeperRuntime:
 
     def dismiss_pending_recoveries(
         self,
-        job_ids: Iterable[str] = (),
+        job_ids: Iterable[str],
     ) -> List[Dict[str, Any]]:
         """Archive recoveries the user explicitly identified as obsolete."""
 
@@ -515,7 +547,7 @@ class KeeperRuntime:
         recoveries = [
             recovery
             for recovery in self.pending_recoveries()
-            if not requested or str(recovery.get("id") or "") in requested
+            if str(recovery.get("id") or "") in requested
         ]
         if not recoveries:
             return []
@@ -562,11 +594,15 @@ class KeeperRuntime:
         event_sink: Optional[Callable] = None,
         *,
         include_manual: bool = True,
+        job_ids: Optional[Iterable[str]] = None,
     ) -> List[BatchResult]:
+        requested = set(job_ids) if job_ids is not None else None
         results: List[BatchResult] = []
         for recovery in self.journal.recoverable_recreations(
             include_manual=include_manual
         ):
+            if requested is not None and recovery["id"] not in requested:
+                continue
             table_name = recovery["table_name"]
             source_dsn = str(
                 (recovery.get("request") or {}).get("source_dsn") or ""
