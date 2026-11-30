@@ -1,8 +1,7 @@
 # Keeper — codigo fuente limpio
 
 Keeper es una aplicacion de escritorio para consultar y mantener tablas Apache Impala. Esta
-carpeta contiene solamente el codigo Python, el recurso visual y la lista de dependencias de
-ejecucion. No incluye instaladores, recuperadores, archivos cifrados ni mecanismos de extraccion.
+carpeta contiene el codigo Python, los recursos visuales y las listas de dependencias.
 
 ## Estructura unica de produccion
 
@@ -22,9 +21,19 @@ Para compilar un ejecutable tambien deben conservarse:
 5. `compilar_keeper.py`
 6. `requirements-compilacion.txt`
 
-La carpeta no incluye otra copia anidada de Keeper, instaladores opacos, archivos BAT,
-PowerShell ni paquetes codificados. `tests/` contiene pruebas automatizadas y no se incorpora
-al ejecutable final.
+`tests/` contiene pruebas automatizadas y no se incorpora al ejecutable final.
+
+## Traslado del proyecto con TXT y Python
+
+`python empaquetar_keeper.py` genera `dist/Keeper_fuentes.txt` con los archivos
+comprimidos en Base64 y su lector `dist/reconstruir_keeper.py`.
+Traslada los dos archivos juntos.
+
+En el equipo de destino, ejecuta `python reconstruir_keeper.py`. El script
+verifica la integridad del TXT y crea una carpeta nueva llamada `Keeper` al lado.
+Usa `--listar` para inspeccionar su contenido o `--destino` para elegir otra
+carpeta nueva. La reconstrucción usa la biblioteca estándar de Python. Las
+dependencias y la compilación se gestionan por separado.
 
 ## Requisitos
 
